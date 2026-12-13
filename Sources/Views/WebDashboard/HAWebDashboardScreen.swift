@@ -20,6 +20,14 @@ struct HAWebDashboardScreen: View {
 
     private let zoomSteps: [Double] = [0.85, 1.0, 1.15, 1.30]
 
+    init(
+        onOpenSettings: @escaping () -> Void,
+        onSwitchToNativeMode: @escaping () -> Void
+    ) {
+        self.onOpenSettings = onOpenSettings
+        self.onSwitchToNativeMode = onSwitchToNativeMode
+    }
+
     var body: some View {
         ZStack {
             Color(red: 0.06, green: 0.08, blue: 0.13)
