@@ -2,37 +2,14 @@
 //  HAWebDashboardManager.swift
 //  HomeAssistantTV
 //
-//  Coordinates the embedded WKWebView, seamless D-Pad Focus + Touchpad Cursor
-//  control modes, HUD feedback, zoom scale, and native tvOS keyboard bridge.
+//  Coordinates the embedded WKWebView with strictly mutually exclusive
+//  D-Pad Navigation Mode (default) and Cursor Mode (toggled via long-press
+//  Play/Pause), plus full-screen camera mute toggle, zoom, and native keyboard.
 //
 
 import SwiftUI
 import UIKit
 import Combine
-
-enum HAWebInputMode: String, CaseIterable, Identifiable {
-    case hybrid = "融合模式（方向键焦点 + 触控板光标）"
-    case cursorOnly = "纯光标模式（方向键与触控板均控光标）"
-    case scroll = "触控板滚屏模式"
-
-    var id: String { rawValue }
-
-    var shortTitle: String {
-        switch self {
-        case .hybrid: return "融合操控"
-        case .cursorOnly: return "纯光标"
-        case .scroll: return "触控滚屏"
-        }
-    }
-
-    var symbol: String {
-        switch self {
-        case .hybrid: return "cursorarrow.and.square.on.square.dashed"
-        case .cursorOnly: return "cursorarrow.motionlines"
-        case .scroll: return "arrow.up.and.down.circle.fill"
-        }
-    }
-}
 
 @MainActor
 final class HAWebDashboardManager: ObservableObject {
@@ -41,16 +18,19 @@ final class HAWebDashboardManager: ObservableObject {
     @Published private(set) var isLoading: Bool = false
     @Published private(set) var loadProgress: Double = 0.0
 
-    @Published var inputMode: HAWebInputMode = .hybrid
+    /// Strictly mutually exclusive modes:
+    /// - false (default): D-Pad navigation + touchpad vertical page scroll
+    /// - true (long-press Play/Pause): Mouse-like Cursor Mode, D-Pad navigation stopped
+    @Published var isCursorMode: Bool = false
     @Published var cursorPosition: CGPoint = CGPoint(x: 960, y: 540)
-    @Published var isCursorVisible: Bool = false
     @Published var isCursorClicking: Bool = false
+    @Published var isCameraFullScreen: Bool = false
     @Published var zoomScale: Double = 1.0
 
     @Published var showQuickBar: Bool = false
     @Published var hudMessage: String?
 
-    // Native tvOS keyboard bridge when user taps a web <input>
+    // Native tvOS keyboard bridge when user clicks a web <input>
     @Published var showTextInputSheet: Bool = false
     @Published var textInputDraft: String = ""
     @Published var textInputPlaceholder: String = ""
@@ -97,11 +77,13 @@ final class HAWebDashboardManager: ObservableObject {
     func rebuildAndReload(config: ServerConfig) {
         loadedBaseURL = nil
         webView = nil
+        isCameraFullScreen = false
         ensureWebView(config: config)
     }
 
     func reloadPage() {
         guard let webView else { return }
+        isCameraFullScreen = false
         HAWebKitBridge.reload(on: webView)
         showHUD("正在刷新 Home Assistant 仪表盘…")
     }
@@ -110,58 +92,54 @@ final class HAWebDashboardManager: ObservableObject {
         guard size.width > 100 && size.height > 100 else { return }
         viewportSize = size
         cursorPosition = CGPoint(
-            x: min(max(cursorPosition.x, 12), size.width - 12),
-            y: min(max(cursorPosition.y, 12), size.height - 12)
+            x: min(max(cursorPosition.x, 10), size.width - 10),
+            y: min(max(cursorPosition.y, 10), size.height - 10)
         )
     }
 
-    // MARK: - Remote Actions (D-Pad Focus + Lovelace Tabs)
+    // MARK: - Mode Switching (Long-Press Play/Pause)
 
-    func moveFocus(delta: Int) {
-        guard webView != nil else { return }
-        if inputMode == .cursorOnly {
-            moveCursor(by: CGSize(width: 0, height: CGFloat(delta) * 58))
-            return
+    func toggleCursorMode() {
+        isCursorMode.toggle()
+        if isCursorMode {
+            // Center cursor gracefully if off-edge
+            cursorPosition = CGPoint(
+                x: min(max(cursorPosition.x, 60), max(120, viewportSize.width - 60)),
+                y: min(max(cursorPosition.y, 60), max(120, viewportSize.height - 60))
+            )
+            ensureRuntimeAndEval("window.__HATV__.enterCursorMode()")
+            showHUD("已进入光标模式 · 播放/确认键点击 · 长按确认键精细控制 · 再长按播放键退出", duration: 3.4)
+        } else {
+            ensureRuntimeAndEval("window.__HATV__.exitCursorMode()")
+            showHUD("已退出光标模式，恢复方向键控制", duration: 2.0)
         }
-        isCursorVisible = false
-        ensureRuntimeAndEval("window.__HATV__.moveFocus(\(delta))") { [weak self] result in
+    }
+
+    // MARK: - D-Pad Mode Controls (Inactive in Cursor Mode)
+
+    func handleDPad(_ direction: String) {
+        guard webView != nil, !isCursorMode else { return }
+        if isCameraFullScreen { return }
+        ensureRuntimeAndEval("window.__HATV__.dpad('\(direction)')") { [weak self] result in
             guard let self, let dict = Self.parseJSON(result) else { return }
             let label = (dict["label"] as? String) ?? ""
-            let idx = (dict["index"] as? Int) ?? 0
-            let total = (dict["total"] as? Int) ?? 0
-            if !label.isEmpty && total > 0 {
-                let suffix = (dict["isSlider"] as? Bool) == true ? " · 左右键可调节" : ""
-                self.showHUD("\(label) (\(idx)/\(total))\(suffix)", duration: 1.8)
+            if !label.isEmpty {
+                let action = (dict["action"] as? String) ?? ""
+                let dur: Double = (action == "slider") ? 1.3 : 1.9
+                self.showHUD(label, duration: dur)
             }
         }
     }
 
-    func switchTab(delta: Int) {
-        guard webView != nil else { return }
-        if inputMode == .cursorOnly {
-            moveCursor(by: CGSize(width: CGFloat(delta) * 58, height: 0))
-            return
-        }
-        isCursorVisible = false
-        ensureRuntimeAndEval("window.__HATV__.switchTab(\(delta))") { [weak self] result in
-            guard let self, let dict = Self.parseJSON(result) else { return }
-            let action = (dict["action"] as? String) ?? "tab"
-            let label = (dict["label"] as? String) ?? ""
-            if action == "slider" {
-                self.showHUD("已调节：\(label)", duration: 1.4)
-            } else if (dict["ok"] as? Bool) == true {
-                let idx = (dict["index"] as? Int) ?? 0
-                let total = (dict["total"] as? Int) ?? 0
-                self.showHUD("标签页：\(label) (\(idx)/\(total))", duration: 2.0)
-            } else if !label.isEmpty {
-                self.showHUD(label, duration: 1.5)
-            }
-        }
-    }
+    // MARK: - Select & Hold Controls
 
     func performPrimarySelect() {
         guard webView != nil else { return }
-        if isCursorVisible || inputMode == .cursorOnly {
+        if isCameraFullScreen {
+            toggleCameraMute()
+            return
+        }
+        if isCursorMode {
             flashCursorClick()
             let x = Int(cursorPosition.x.rounded())
             let y = Int(cursorPosition.y.rounded())
@@ -176,42 +154,42 @@ final class HAWebDashboardManager: ObservableObject {
     }
 
     func performHoldSelect() {
-        guard webView != nil else { return }
-        if isCursorVisible || inputMode == .cursorOnly {
+        guard webView != nil, !isCameraFullScreen else { return }
+        if isCursorMode {
             flashCursorClick()
             let x = Int(cursorPosition.x.rounded())
             let y = Int(cursorPosition.y.rounded())
             ensureRuntimeAndEval("window.__HATV__.cursorHold(\(x), \(y))") { [weak self] _ in
-                self?.showHUD("长按操作：呼出精细控制", duration: 1.6)
+                self?.showHUD("已调出精细控制窗口", duration: 1.6)
             }
         } else {
             ensureRuntimeAndEval("window.__HATV__.holdFocused()") { [weak self] _ in
-                self?.showHUD("长按操作：呼出精细控制", duration: 1.6)
+                self?.showHUD("已调出精细控制窗口", duration: 1.6)
             }
         }
     }
 
-    // MARK: - Touchpad Virtual Cursor & Scroll
+    // MARK: - Touchpad Pan (D-Pad Mode = Vertical Scroll, Cursor Mode = Cursor Move)
 
     func handleTouchpadPan(translation: CGSize) {
-        if inputMode == .scroll {
-            scrollPage(dx: -translation.width * 1.6, dy: -translation.height * 1.6)
-            return
+        guard webView != nil, !isCameraFullScreen else { return }
+        if isCursorMode {
+            moveCursor(by: CGSize(width: translation.width * 1.35, height: translation.height * 1.35))
+        } else {
+            // In D-Pad Mode, touchpad strictly scrolls the dashboard vertically!
+            let dy = -translation.height * 1.85
+            if abs(dy) > 1.5 {
+                ensureRuntimeAndEval("window.__HATV__.scrollBy(0, \(Int(dy.rounded())))")
+            }
         }
-        // In hybrid or cursorOnly mode, touching/swiping the Siri Remote touchpad
-        // immediately wakes the smooth glowing virtual cursor!
-        moveCursor(by: CGSize(width: translation.width * 1.35, height: translation.height * 1.35))
     }
 
     func moveCursor(by delta: CGSize) {
-        if !isCursorVisible {
-            isCursorVisible = true
-        }
-        let nx = min(max(cursorPosition.x + delta.width, 10), max(100, viewportSize.width - 10))
-        let ny = min(max(cursorPosition.y + delta.height, 10), max(100, viewportSize.height - 10))
+        guard isCursorMode else { return }
+        let nx = min(max(cursorPosition.x + delta.width, 8), max(100, viewportSize.width - 8))
+        let ny = min(max(cursorPosition.y + delta.height, 8), max(100, viewportSize.height - 8))
         cursorPosition = CGPoint(x: nx, y: ny)
 
-        // Throttle JS hover + edge auto-scroll dispatch to ~30Hz for silky 60fps UI cursor
         let now = Date().timeIntervalSinceReferenceDate
         if now - lastCursorJSTime >= 0.032 {
             lastCursorJSTime = now
@@ -219,11 +197,16 @@ final class HAWebDashboardManager: ObservableObject {
         }
     }
 
-    func scrollPage(dx: CGFloat, dy: CGFloat) {
-        ensureRuntimeAndEval("window.__HATV__.scrollBy(\(Int(dx)), \(Int(dy)))")
-    }
+    // MARK: - Camera Mute & Menu / Back / Sidebar / Zoom
 
-    // MARK: - Menu / Sidebar / Zoom / Keyboard
+    func toggleCameraMute() {
+        guard webView != nil else { return }
+        ensureRuntimeAndEval("window.__HATV__.toggleCameraMute()") { [weak self] result in
+            guard let self, let dict = Self.parseJSON(result) else { return }
+            let msg = (dict["message"] as? String) ?? "已切换静音状态"
+            self.showHUD(msg, duration: 2.0)
+        }
+    }
 
     func handleMenuPress() {
         if showTextInputSheet {
@@ -234,13 +217,23 @@ final class HAWebDashboardManager: ObservableObject {
             showQuickBar = false
             return
         }
-        // First try closing any open Home Assistant dialog (e.g. more-info popup)
         ensureRuntimeAndEval("window.__HATV__.closeTopDialogOrBack()") { [weak self] result in
             guard let self else { return }
-            if (result as? String) == "closed" {
+            let status = (result as? String) ?? "none"
+            switch status {
+            case "camera_closed":
+                self.isCameraFullScreen = false
+                self.showHUD("已退出全屏监控", duration: 1.4)
+            case "dialog_closed":
                 self.showHUD("已关闭弹窗", duration: 1.2)
-            } else {
-                self.showQuickBar = true
+            case "sidebar_closed":
+                self.showHUD("已收起侧边栏", duration: 1.4)
+            default:
+                if self.isCursorMode {
+                    self.toggleCursorMode()
+                } else {
+                    self.showQuickBar = true
+                }
             }
         }
     }
@@ -248,7 +241,7 @@ final class HAWebDashboardManager: ObservableObject {
     func toggleSidebar() {
         showQuickBar = false
         ensureRuntimeAndEval("window.__HATV__.toggleSidebar()")
-        showHUD("已切换 Home Assistant 侧边栏", duration: 1.6)
+        showHUD("已切换侧边栏", duration: 1.5)
     }
 
     func applyZoom(_ scale: Double) {
@@ -268,6 +261,11 @@ final class HAWebDashboardManager: ObservableObject {
 
     private func handleClickResult(_ result: Any?) {
         guard let dict = Self.parseJSON(result) else { return }
+        if (dict["isCameraFullScreen"] as? Bool) == true {
+            isCameraFullScreen = true
+            showHUD("全屏监控 · 按静音键或确认键切换声音 · Menu 退出", duration: 2.8)
+            return
+        }
         if (dict["isTextInput"] as? Bool) == true {
             textInputDraft = (dict["value"] as? String) ?? ""
             textInputPlaceholder = (dict["placeholder"] as? String) ?? "请输入文本"
@@ -284,10 +282,9 @@ final class HAWebDashboardManager: ObservableObject {
 
     private func ensureRuntimeAndEval(_ call: String, completion: ((Any?) -> Void)? = nil) {
         guard let webView else { return }
-        // Guard against navigation resets by lazily re-mounting __HATV__ if absent
         let wrapped = """
         (function() {
-          if (!window.__HATV__ || window.__HATV__.version !== 2) {
+          if (!window.__HATV__ || window.__HATV__.version !== 3) {
             \(HAWebControllerJS.runtimeScript)
           }
           return \(call);
@@ -300,14 +297,16 @@ final class HAWebDashboardManager: ObservableObject {
 
     private func startProgressMonitor() {
         progressTimer?.invalidate()
-        progressTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
+        progressTimer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, let webView = self.webView else { return }
                 let loading = HAWebKitBridge.isLoading(on: webView)
                 let progress = HAWebKitBridge.estimatedProgress(on: webView)
+                let finishedNow = self.isLoading && !loading
                 self.isLoading = loading
                 self.loadProgress = progress
-                if !loading && progress >= 0.99 {
+                if finishedNow || (!loading && progress >= 0.99) {
+                    self.ensureRuntimeAndEval("window.__HATV__.enforceLayout()")
                     if abs(self.zoomScale - 1.0) > 0.01 {
                         self.ensureRuntimeAndEval("window.__HATV__.setZoom(\(self.zoomScale))")
                     }

@@ -2,11 +2,11 @@
 //  HAWebDashboardScreen.swift
 //  HomeAssistantTV
 //
-//  Full-screen native Home Assistant Web Dashboard container with:
-//    - 60fps Apple TV virtual pointer overlay (touchpad controlled)
-//    - Subtle auto-fading HUD for tab switching & button focus feedback
-//    - Play/Pause floating Quick Bar (mode switch, sidebar, zoom, refresh, settings)
-//    - Native tvOS keyboard sheet for web text inputs
+//  Edge-to-edge full-screen Home Assistant Web Dashboard with:
+//    - Zero tvOS safe-area overscan padding
+//    - Strictly mutually exclusive D-Pad Mode (default) vs Cursor Mode (long-press Play/Pause)
+//    - 60fps Apple TV virtual pointer overlay (shown ONLY in Cursor Mode)
+//    - Subtle mode/action HUD + floating Quick Bar + native tvOS keyboard sheet
 //
 
 import SwiftUI
@@ -37,7 +37,7 @@ struct HAWebDashboardScreen: View {
                 HAWebViewRepresentable(manager: manager)
                     .ignoresSafeArea()
 
-                // Top thin loading progress bar
+                // Thin top loading bar
                 if manager.isLoading && manager.loadProgress < 0.99 {
                     VStack {
                         GeometryReader { geo in
@@ -53,19 +53,43 @@ struct HAWebDashboardScreen: View {
                     .allowsHitTesting(false)
                 }
 
-                // 60fps Glowing Apple TV Virtual Cursor Overlay
-                if manager.isCursorVisible {
+                // 60fps Virtual Pointer (ONLY visible in Cursor Mode!)
+                if manager.isCursorMode {
                     VirtualCursorPointer(isClicking: manager.isCursorClicking)
                         .position(manager.cursorPosition)
                         .allowsHitTesting(false)
+
+                    // Subtle corner pill indicating Cursor Mode is active
+                    VStack {
+                        HStack {
+                            Spacer()
+                            HStack(spacing: 10) {
+                                Image(systemName: "cursorarrow.click.2")
+                                    .font(.system(size: 18, weight: .bold))
+                                    .foregroundColor(TVTheme.haBlue)
+                                Text("光标模式 · 播放/确认键点击 · 长按播放键退出")
+                                    .font(.system(size: 18, weight: .semibold, design: .rounded))
+                                    .foregroundColor(.white.opacity(0.92))
+                            }
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 10)
+                            .background(Capsule().fill(Color.black.opacity(0.72)))
+                            .overlay(Capsule().strokeBorder(TVTheme.haBlue.opacity(0.5), lineWidth: 1.2))
+                            .padding(.top, 16)
+                            .padding(.trailing, 24)
+                        }
+                        Spacer()
+                    }
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
                 }
 
-                // Subtle bottom HUD Pill (tab / button / mode feedback)
+                // Bottom auto-fading HUD Pill
                 VStack {
                     Spacer()
                     if let hud = manager.hudMessage, !hud.isEmpty {
                         HStack(spacing: 12) {
-                            Image(systemName: manager.isCursorVisible ? "cursorarrow.click.2" : "sparkles")
+                            Image(systemName: manager.isCursorMode ? "cursorarrow.click.2" : "sparkles")
                                 .font(.system(size: 20, weight: .bold))
                                 .foregroundColor(TVTheme.haBlue)
                             Text(hud)
@@ -84,14 +108,15 @@ struct HAWebDashboardScreen: View {
                                 .strokeBorder(TVTheme.haBlue.opacity(0.55), lineWidth: 1.5)
                         )
                         .shadow(color: .black.opacity(0.55), radius: 18, y: 8)
-                        .padding(.bottom, 34)
+                        .padding(.bottom, 26)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
+                .ignoresSafeArea()
                 .animation(.spring(response: 0.28, dampingFraction: 0.82), value: manager.hudMessage)
                 .allowsHitTesting(false)
 
-                // Play/Pause / Menu Floating Quick Control Bar
+                // Floating Quick Control Bar (Short-press Play/Pause in D-Pad Mode)
                 if manager.showQuickBar {
                     quickBarOverlay
                         .transition(.opacity.combined(with: .move(edge: .top)))
@@ -109,7 +134,7 @@ struct HAWebDashboardScreen: View {
         .animation(.spring(response: 0.26, dampingFraction: 0.84), value: manager.showQuickBar)
         .onAppear {
             manager.ensureWebView(config: store.config)
-            manager.showHUD("左右切标签 · 上下切按钮 · 触控板控光标 · 播放键呼出菜单", duration: 3.6)
+            manager.showHUD("方向键模式：左右切标签 · 上下切按钮 · 触控板滚屏 · 长按播放键切光标", duration: 3.8)
         }
         .onChange(of: store.config.baseURLString) { _, _ in
             manager.rebuildAndReload(config: store.config)
@@ -134,10 +159,10 @@ struct HAWebDashboardScreen: View {
                         .font(.system(size: 30, weight: .bold))
                         .foregroundColor(TVTheme.haBlue)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Home Assistant 遥控快捷栏")
+                        Text("Home Assistant 快捷栏")
                             .font(.system(size: 32, weight: .bold, design: .rounded))
                             .foregroundColor(.white)
-                        Text("左右键：切标签页 / 调滑块 · 上下键：切卡片按钮 · 触控板：虚拟光标 · 长按确认：精细弹窗")
+                        Text("方向键模式：左右切标签(最左再按左→侧边栏) · 上下切按钮 · 触控板滚屏 · 长按播放键进/出光标模式")
                             .font(.system(size: 19, weight: .medium))
                             .foregroundColor(TVTheme.textSecondary)
                     }
@@ -149,9 +174,17 @@ struct HAWebDashboardScreen: View {
                     .buttonStyle(TVPillButtonStyle(accentColor: TVTheme.haBlue, isSelected: true))
                 }
 
-                // Row 1: Quick Dashboard Actions
+                // Row 1: Primary Quick Actions
                 HStack(spacing: 18) {
-                    quickActionButton("展开/收起侧边栏", symbol: "sidebar.left", accent: TVTheme.haBlue) {
+                    quickActionButton(
+                        manager.isCursorMode ? "退出光标模式" : "开启光标模式",
+                        symbol: "cursorarrow.click.2",
+                        accent: TVTheme.haBlue
+                    ) {
+                        manager.showQuickBar = false
+                        manager.toggleCursorMode()
+                    }
+                    quickActionButton("展开/收起侧边栏", symbol: "sidebar.left", accent: TVTheme.coolCyan) {
                         manager.toggleSidebar()
                     }
                     quickActionButton("刷新仪表盘", symbol: "arrow.clockwise", accent: TVTheme.ecoGreen) {
@@ -170,51 +203,28 @@ struct HAWebDashboardScreen: View {
                 }
                 .focusSection()
 
-                // Row 2: Control Mode & Zoom
-                HStack(spacing: 34) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("遥控器交互模式")
-                            .font(.system(size: 20, weight: .semibold))
-                            .foregroundColor(TVTheme.textSecondary)
-                        HStack(spacing: 14) {
-                            ForEach(HAWebInputMode.allCases) { mode in
-                                Button {
-                                    manager.inputMode = mode
-                                    manager.isCursorVisible = (mode == .cursorOnly)
-                                    manager.showQuickBar = false
-                                    manager.showHUD("已切换：\(mode.shortTitle)")
-                                } label: {
-                                    Label(mode.shortTitle, systemImage: mode.symbol)
-                                        .font(.system(size: 20, weight: .semibold, design: .rounded))
-                                }
-                                .buttonStyle(TVPillButtonStyle(accentColor: TVTheme.haBlue, isSelected: manager.inputMode == mode))
+                // Row 2: Page Zoom
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("页面缩放比例")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundColor(TVTheme.textSecondary)
+                    HStack(spacing: 16) {
+                        ForEach(zoomSteps, id: \.self) { step in
+                            Button("\(Int((step * 100).rounded()))%") {
+                                store.config.webZoomScale = step
+                                store.saveConfig()
+                                manager.applyZoom(step)
                             }
-                        }
-                    }
-
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("页面缩放比例")
-                            .font(.system(size: 20, weight: .semibold))
-                            .foregroundColor(TVTheme.textSecondary)
-                        HStack(spacing: 14) {
-                            ForEach(zoomSteps, id: \.self) { step in
-                                Button("\(Int((step * 100).rounded()))%") {
-                                    store.config.webZoomScale = step
-                                    store.saveConfig()
-                                    manager.applyZoom(step)
-                                }
-                                .font(.system(size: 20, weight: .semibold, design: .rounded))
-                                .buttonStyle(
-                                    TVPillButtonStyle(
-                                        accentColor: TVTheme.coolCyan,
-                                        isSelected: abs(manager.zoomScale - step) < 0.03
-                                    )
+                            .font(.system(size: 21, weight: .semibold, design: .rounded))
+                            .buttonStyle(
+                                TVPillButtonStyle(
+                                    accentColor: TVTheme.coolCyan,
+                                    isSelected: abs(manager.zoomScale - step) < 0.03
                                 )
-                            }
+                            )
                         }
+                        Spacer()
                     }
-
-                    Spacer()
                 }
                 .focusSection()
             }
@@ -241,13 +251,13 @@ struct HAWebDashboardScreen: View {
         Button(action: action) {
             HStack(spacing: 12) {
                 Image(systemName: symbol)
-                    .font(.system(size: 24, weight: .bold))
+                    .font(.system(size: 23, weight: .bold))
                     .foregroundColor(accent)
                 Text(title)
-                    .font(.system(size: 22, weight: .bold, design: .rounded))
+                    .font(.system(size: 21, weight: .bold, design: .rounded))
                     .foregroundColor(.white)
             }
-            .padding(.horizontal, 26)
+            .padding(.horizontal, 24)
             .padding(.vertical, 18)
         }
         .buttonStyle(TVCardButtonStyle(accentColor: accent, isActive: false, cornerRadius: 20, scaleOnFocus: 1.06))
@@ -294,14 +304,12 @@ private struct VirtualCursorPointer: View {
 
     var body: some View {
         ZStack {
-            // Outer luminous halo
             Circle()
                 .fill(TVTheme.haBlue.opacity(isClicking ? 0.45 : 0.24))
                 .frame(width: isClicking ? 48 : 38, height: isClicking ? 48 : 38)
 
-            // Crisp translucent glass ring
             Circle()
-                .fill(Color.white.opacity(0.92))
+                .fill(Color.white.opacity(0.94))
                 .frame(width: isClicking ? 18 : 22, height: isClicking ? 18 : 22)
                 .overlay(
                     Circle()

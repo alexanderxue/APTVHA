@@ -2,24 +2,32 @@
 //  HAWebControllerJS.swift
 //  HomeAssistantTV
 //
-//  JavaScript engine injected into the embedded tvOS WKWebView to give Home
-//  Assistant's real Lovelace Web Dashboard first-class Siri Remote support:
-//    - Auto-authentication via localStorage.hassTokens
-//    - Recursive Shadow DOM traversal (piercing 10+ HA/Lit Shadow Roots)
-//    - Left/Right D-Pad: switch Lovelace dashboard views/tabs (or adjust focused slider)
-//    - Up/Down D-Pad: step focus across every clickable button/control inside cards & dialogs
-//    - Select: tap focused element; Long-press Select: HA hold_action (more-info)
-//    - Touchpad Cursor: 60fps virtual pointer hover, edge auto-scroll, exact click & drag
+//  Precision JavaScript engine for Home Assistant Lovelace on Apple TV:
+//    1. Zero-margin full-bleed viewport (strips tvOS safe-area overscan padding)
+//       and defaults sidebar to collapsed ("always_hidden") on the Home dashboard.
+//    2. Collapsed-sidebar D-Pad mode:
+//         - Up/Down: sequential focus across every interactive button/control & camera card
+//         - Left/Right: switch top Lovelace tabs; pressing Left on leftmost tab focuses
+//           the "Expand Sidebar" (ha-menu-button) control
+//    3. Expanded-sidebar D-Pad mode:
+//         - Up/Down/Left/Right: full 2D spatial navigation across every interactive element
+//           on screen (sidebar items, top tabs, avatar/profile, settings, collapse button)
+//    4. Slider focus takeover:
+//         - When focused on any draggable slider/dial, Left/Right drags the slider value;
+//           leaving the slider restores Left/Right navigation automatically.
+//    5. Camera cards:
+//         - All camera cards are focusable; clicking enters true full-screen camera view;
+//           Mute/Select toggles video muted state; Menu exits full-screen cleanly.
+//    6. Cursor mode (strictly mutually exclusive with D-Pad mode):
+//         - Mouse-identical pointer move, hover highlight, edge scroll, click & hold.
 //
 
 import Foundation
 
 enum HAWebControllerJS {
 
-    // MARK: - DocumentStart Auto-Auth Script
+    // MARK: - DocumentStart Auto-Auth, Collapsed Sidebar & Zero-Margin Bootstrap
 
-    /// Injects Home Assistant `hassTokens` into localStorage before HA boots
-    /// so the real web dashboard opens directly into the user's home view.
     static func autoAuthScript(baseURL: String, token: String, webTokensJSON: String?) -> String {
         let normalizedURL: String = {
             var s = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -62,45 +70,115 @@ enum HAWebControllerJS {
                 window.localStorage.setItem('hassTokens', payload);
               }
             }
+            // Start with sidebar collapsed so the Home ("家") dashboard sits edge-to-edge
+            window.localStorage.setItem('dockedSidebar', '"always_hidden"');
           } catch (e) {}
+
+          function applyZeroMargin() {
+            try {
+              if (document.head) {
+                var vp = document.querySelector('meta[name="viewport"]');
+                if (vp) {
+                  vp.setAttribute('content', 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover');
+                }
+                if (!document.getElementById('__hatv_zero_margin_css__')) {
+                  var st = document.createElement('style');
+                  st.id = '__hatv_zero_margin_css__';
+                  st.textContent = [
+                    ':root, html, body, home-assistant {',
+                    '  margin: 0 !important;',
+                    '  padding: 0 !important;',
+                    '  --safe-area-inset-top: 0px !important;',
+                    '  --safe-area-inset-bottom: 0px !important;',
+                    '  --safe-area-inset-left: 0px !important;',
+                    '  --safe-area-inset-right: 0px !important;',
+                    '  --app-drawer-width: 256px;',
+                    '}',
+                    'html, body { width: 100vw !important; height: 100vh !important; overflow: hidden !important; }'
+                  ].join('\\n');
+                  document.head.appendChild(st);
+                }
+              }
+            } catch (e) {}
+          }
+
+          if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', applyZeroMargin);
+          } else {
+            applyZeroMargin();
+          }
         })();
         """
     }
 
-    // MARK: - Full Shadow-DOM Remote & Cursor Runtime
+    // MARK: - Full Shadow-DOM Remote & Cursor Runtime (v3)
 
-    /// Mounted once on `window.__HATV__` (idempotent; safe to re-run anytime).
     static let runtimeScript: String = #"""
     (function() {
-      if (window.__HATV__ && window.__HATV__.version === 2) return;
+      if (window.__HATV__ && window.__HATV__.version === 3) return;
 
       const INTERACTIVE_TAGS = new Set([
         'BUTTON', 'A', 'INPUT', 'SELECT', 'TEXTAREA',
         'HA-ICON-BUTTON', 'HA-BUTTON', 'HA-SWITCH', 'HA-CONTROL-SWITCH',
-        'HA-CONTROL-BUTTON', 'HA-CONTROL-SLIDER', 'HA-SLIDER',
-        'HA-TILE-ICON', 'HA-TILE-INFO', 'HA-CHIP', 'HA-ASSIST-CHIP',
-        'HUI-GENERIC-ENTITY-ROW', 'MWC-BUTTON', 'MWC-ICON-BUTTON',
-        'MD-FILLED-BUTTON', 'MD-TEXT-BUTTON', 'SL-BUTTON',
-        'MUSHROOM-BUTTON', 'MUSHROOM-SHAPE-ICON', 'HA-CONTROL-NUMBER-BUTTONS'
+        'HA-CONTROL-BUTTON', 'HA-CONTROL-SLIDER', 'HA-SLIDER', 'MD-SLIDER',
+        'HA-CONTROL-CIRCULAR-SLIDER', 'HA-TILE-ICON', 'HA-TILE-INFO',
+        'HA-CHIP', 'HA-ASSIST-CHIP', 'HA-MENU-BUTTON', 'HA-LIST-ITEM',
+        'MD-LIST-ITEM', 'PAPER-ICON-BUTTON', 'PAPER-ITEM', 'PAPER-TAB',
+        'SL-TAB', 'HA-TAB', 'HUI-GENERIC-ENTITY-ROW', 'MWC-BUTTON',
+        'MWC-ICON-BUTTON', 'MD-FILLED-BUTTON', 'MD-TEXT-BUTTON', 'SL-BUTTON',
+        'MUSHROOM-BUTTON', 'MUSHROOM-SHAPE-ICON', 'HA-CONTROL-NUMBER-BUTTONS',
+        'HA-USER-BADGE'
+      ]);
+
+      const CAMERA_TAGS = new Set([
+        'HUI-PICTURE-ENTITY-CARD', 'HUI-PICTURE-GLANCE-CARD',
+        'HA-CAMERA-STREAM', 'HA-HLS-PLAYER', 'HA-WEB-RTC-PLAYER'
       ]);
 
       const INTERACTIVE_ROLES = new Set([
-        'button', 'switch', 'slider', 'checkbox', 'radio', 'option', 'menuitem', 'link'
+        'button', 'switch', 'slider', 'checkbox', 'radio', 'option', 'menuitem', 'link', 'tab'
       ]);
 
-      const TAB_SELECTORS = [
-        'ha-tab', 'paper-tab', 'sl-tab', '[role="tab"]',
-        'ha-tab-group a', '.tabs a', 'ha-tabs > *'
-      ];
-
       let currentFocusEl = null;
-      let focusIndex = -1;
       let lastInputEl = null;
       let syncRafId = 0;
       let syncUntil = 0;
-      let dragTargetEl = null;
+      let fullScreenCamOverlay = null;
+      let fullScreenOrigParent = null;
+      let fullScreenOrigNext = null;
+      let fullScreenOrigStyle = '';
+      let fullScreenStreamEl = null;
 
-      // ---------- Overlay Highlight Rings (Pierce All Shadow DOM) ----------
+      // ---------- Zero-Margin Shadow DOM CSS Injector ----------
+      function injectShadowZeroMargin() {
+        const cssText = [
+          ':host {',
+          '  --safe-area-inset-top: 0px !important;',
+          '  --safe-area-inset-bottom: 0px !important;',
+          '  --safe-area-inset-left: 0px !important;',
+          '  --safe-area-inset-right: 0px !important;',
+          '}',
+          '.header, app-header, .toolbar, .mdc-drawer, aside, ha-sidebar, #view {',
+          '  padding-top: 0px !important;',
+          '  padding-left: 0px !important;',
+          '}'
+        ].join('\n');
+
+        walkShadowTree(document.documentElement, function(el) {
+          if (!el.shadowRoot) return;
+          const tag = (el.tagName || '').toUpperCase();
+          if (tag === 'HOME-ASSISTANT' || tag === 'HOME-ASSISTANT-MAIN' || tag === 'HUI-ROOT' || tag === 'HA-DRAWER' || tag === 'HA-SIDEBAR') {
+            if (!el.shadowRoot.getElementById('__hatv_shadow_zm__')) {
+              const st = document.createElement('style');
+              st.id = '__hatv_shadow_zm__';
+              st.textContent = cssText;
+              el.shadowRoot.appendChild(st);
+            }
+          }
+        });
+      }
+
+      // ---------- Overlay Highlight Rings ----------
       function ensureRing(id, borderColor, bgColor, shadowColor) {
         let el = document.getElementById(id);
         if (!el && document.documentElement) {
@@ -111,10 +189,10 @@ enum HAWebControllerJS {
             'pointer-events: none',
             'z-index: 2147483646',
             'border-radius: 14px',
-            'border: 3.5px solid ' + borderColor,
+            'border: 4px solid ' + borderColor,
             'background: ' + bgColor,
-            'box-shadow: 0 0 0 2px rgba(0,0,0,0.45), 0 0 22px ' + shadowColor,
-            'transition: left 0.14s cubic-bezier(.2,.8,.2,1), top 0.14s cubic-bezier(.2,.8,.2,1), width 0.14s cubic-bezier(.2,.8,.2,1), height 0.14s cubic-bezier(.2,.8,.2,1), opacity 0.16s ease',
+            'box-shadow: 0 0 0 2px rgba(0,0,0,0.45), 0 0 24px ' + shadowColor,
+            'transition: left 0.13s cubic-bezier(.2,.8,.2,1), top 0.13s cubic-bezier(.2,.8,.2,1), width 0.13s cubic-bezier(.2,.8,.2,1), height 0.13s cubic-bezier(.2,.8,.2,1), opacity 0.14s ease',
             'opacity: 0',
             'left: 0px',
             'top: 0px',
@@ -123,6 +201,11 @@ enum HAWebControllerJS {
             'box-sizing: border-box'
           ].join(';');
           document.documentElement.appendChild(el);
+        }
+        if (el) {
+          el.style.borderColor = borderColor;
+          el.style.background = bgColor;
+          el.style.boxShadow = '0 0 0 2px rgba(0,0,0,0.45), 0 0 24px ' + shadowColor;
         }
         return el;
       }
@@ -150,7 +233,11 @@ enum HAWebControllerJS {
           if (currentFocusEl && currentFocusEl.isConnected) {
             const r = currentFocusEl.getBoundingClientRect();
             if (r.width >= 6 && r.height >= 6) {
-              showRing('__hatv_focus_ring__', r, '#18BCF2', 'rgba(24,188,242,0.10)', 'rgba(24,188,242,0.68)');
+              const slider = isSlider(currentFocusEl);
+              const border = slider ? '#FFC247' : '#18BCF2';
+              const bg = slider ? 'rgba(255,194,71,0.14)' : 'rgba(24,188,242,0.11)';
+              const glow = slider ? 'rgba(255,194,71,0.75)' : 'rgba(24,188,242,0.72)';
+              showRing('__hatv_focus_ring__', r, border, bg, glow);
             }
           }
           if (now < syncUntil) {
@@ -164,10 +251,9 @@ enum HAWebControllerJS {
 
       // ---------- Recursive Shadow DOM Helpers ----------
       function deepElementFromPoint(x, y) {
-        let root = document;
-        let el = root.elementFromPoint(x, y);
+        let el = document.elementFromPoint(x, y);
         let guard = 0;
-        while (el && el.shadowRoot && typeof el.shadowRoot.elementFromPoint === 'function' && guard < 20) {
+        while (el && el.shadowRoot && typeof el.shadowRoot.elementFromPoint === 'function' && guard < 24) {
           guard++;
           const inner = el.shadowRoot.elementFromPoint(x, y);
           if (!inner || inner === el) break;
@@ -181,7 +267,7 @@ enum HAWebControllerJS {
         const children = root.children || [];
         for (let i = 0; i < children.length; i++) {
           const el = children[i];
-          if (el.id === '__hatv_focus_ring__' || el.id === '__hatv_hover_ring__') continue;
+          if (el.id === '__hatv_focus_ring__' || el.id === '__hatv_hover_ring__' || el.id === '__hatv_cam_fullscreen__') continue;
           if (skipPredicate && skipPredicate(el)) continue;
           visitor(el);
           if (el.shadowRoot) {
@@ -194,7 +280,8 @@ enum HAWebControllerJS {
       function isVisible(el) {
         if (!el || !el.isConnected) return false;
         const r = el.getBoundingClientRect();
-        if (r.width < 14 || r.height < 14) return false;
+        if (r.width < 12 || r.height < 12) return false;
+        if (r.right <= 0 || r.bottom <= 0 || r.left >= window.innerWidth + 20) return false;
         const cs = window.getComputedStyle(el);
         if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.05) {
           return false;
@@ -220,11 +307,41 @@ enum HAWebControllerJS {
         if (role === 'slider') return true;
         if (tag === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'range') return true;
         if (tag.indexOf('SLIDER') !== -1) return true;
+        // Check if immediate shadow child is a slider
+        if (el.shadowRoot) {
+          const inner = el.shadowRoot.querySelector('[role="slider"], input[type="range"], ha-control-slider, ha-slider');
+          if (inner && isVisible(inner)) return true;
+        }
+        return false;
+      }
+
+      function isCameraElement(el) {
+        if (!el || el.nodeType !== 1) return false;
+        const tag = (el.tagName || '').toUpperCase();
+        if (CAMERA_TAGS.has(tag)) return true;
+        if (tag === 'VIDEO') return true;
+        if (tag === 'HA-CARD') {
+          let hasCam = false;
+          walkShadowTree(el.shadowRoot || el, function(child) {
+            const ct = (child.tagName || '').toUpperCase();
+            if (ct === 'HA-CAMERA-STREAM' || ct === 'HA-HLS-PLAYER' || ct === 'HA-WEB-RTC-PLAYER' || ct === 'VIDEO') {
+              hasCam = true;
+            }
+            if (ct === 'IMG' && (child.src || '').indexOf('camera_proxy') !== -1) {
+              hasCam = true;
+            }
+          });
+          if (hasCam) return true;
+        }
         return false;
       }
 
       function getReadableLabel(el) {
         if (!el) return '';
+        if (isCameraElement(el)) {
+          const name = (el.innerText || '').replace(/\s+/g, ' ').trim();
+          return name ? ('摄像头：' + name.slice(0, 32)) : '摄像头画面';
+        }
         const candidates = [
           el.getAttribute && el.getAttribute('aria-label'),
           el.getAttribute && el.getAttribute('title'),
@@ -235,7 +352,6 @@ enum HAWebControllerJS {
           const s = (candidates[i] || '').replace(/\s+/g, ' ').trim();
           if (s.length > 0) return s.slice(0, 42);
         }
-        // Climb up to nearest card/row for friendly label
         let p = el;
         let steps = 0;
         while (p && steps < 6) {
@@ -247,21 +363,11 @@ enum HAWebControllerJS {
         return (el.tagName || '控件').toLowerCase();
       }
 
-      function findNearestInteractive(el) {
-        let cur = el;
-        let steps = 0;
-        while (cur && steps < 10) {
-          steps++;
-          if (isInteractiveElement(cur)) return cur;
-          cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host);
-        }
-        return el;
-      }
-
       function isInteractiveElement(el) {
         if (!el || el.nodeType !== 1) return false;
         const tag = (el.tagName || '').toUpperCase();
         if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+        if (isCameraElement(el)) return true;
         if (INTERACTIVE_TAGS.has(tag)) {
           if (tag === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'hidden') return false;
           return true;
@@ -276,14 +382,25 @@ enum HAWebControllerJS {
         if (el.classList && (
           el.classList.contains('clickable') ||
           el.classList.contains('tile') ||
-          el.classList.contains('container') && window.getComputedStyle(el).cursor === 'pointer'
+          (el.classList.contains('container') && window.getComputedStyle(el).cursor === 'pointer')
         )) {
           return true;
         }
         return false;
       }
 
-      // ---------- Find Open Dialog / Active Lovelace View / Tabs ----------
+      function findNearestInteractive(el) {
+        let cur = el;
+        let steps = 0;
+        while (cur && steps < 12) {
+          steps++;
+          if (isInteractiveElement(cur)) return cur;
+          cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host);
+        }
+        return el;
+      }
+
+      // ---------- HA Structural Elements (Dialog / Sidebar / Menu Button / Tabs) ----------
       function findActiveDialog() {
         let found = null;
         walkShadowTree(document.documentElement, function(el) {
@@ -304,6 +421,52 @@ enum HAWebControllerJS {
           }
         });
         return found;
+      }
+
+      function isSidebarExpanded() {
+        let expanded = false;
+        walkShadowTree(document.documentElement, function(el) {
+          const tag = (el.tagName || '').toUpperCase();
+          if (tag === 'HA-DRAWER') {
+            if (el.open === true || el.hasAttribute('open')) {
+              expanded = true;
+            }
+          } else if (tag === 'HA-SIDEBAR') {
+            if (isVisible(el)) {
+              const r = el.getBoundingClientRect();
+              if (r.width >= 100 && r.right >= 80 && r.left >= -20) {
+                expanded = true;
+              }
+            }
+          }
+        });
+        return expanded;
+      }
+
+      function findMenuButton() {
+        let btn = null;
+        walkShadowTree(document.documentElement, function(el) {
+          if (btn) return;
+          const tag = (el.tagName || '').toUpperCase();
+          if (tag === 'HA-MENU-BUTTON' && isVisible(el)) {
+            btn = el;
+          }
+        });
+        if (!btn) {
+          // Fallback: top-left icon button inside hui-root header
+          const huiRoot = findHuiRoot();
+          if (huiRoot && huiRoot.shadowRoot) {
+            walkShadowTree(huiRoot.shadowRoot, function(el) {
+              if (btn) return;
+              const tag = (el.tagName || '').toUpperCase();
+              if ((tag === 'HA-ICON-BUTTON' || tag === 'BUTTON') && isVisible(el)) {
+                const r = el.getBoundingClientRect();
+                if (r.left < 90 && r.top < 90) btn = el;
+              }
+            });
+          }
+        }
+        return btn;
       }
 
       function findHuiRoot() {
@@ -334,93 +497,103 @@ enum HAWebControllerJS {
         walkShadowTree(searchRoot, function(el) {
           const tag = (el.tagName || '').toUpperCase();
           const role = (el.getAttribute && el.getAttribute('role') || '').toLowerCase();
-          const isTab = (
-            tag === 'PAPER-TAB' ||
-            tag === 'SL-TAB' ||
-            tag === 'HA-TAB' ||
-            role === 'tab'
-          );
+          const isTab = (tag === 'PAPER-TAB' || tag === 'SL-TAB' || tag === 'HA-TAB' || role === 'tab');
           if (isTab && isVisible(el) && !seen.has(el)) {
             const r = el.getBoundingClientRect();
-            // Tabs live in the top header area
-            if (r.top < 140 && r.width >= 24 && r.height >= 20) {
+            if (r.top < 120 && r.width >= 24 && r.height >= 20) {
               seen.add(el);
               tabs.push(el);
             }
           }
         });
-        // Sort left to right
         tabs.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
         return tabs;
       }
 
-      // ---------- Collect Focusable Buttons Inside Cards / Dialog ----------
-      function collectTargets() {
-        const dialog = findActiveDialog();
-        const scopeRoot = dialog ? (dialog.shadowRoot || dialog) : findActiveViewContainer();
-        const raw = [];
+      function getActiveTabIndex(tabs) {
+        for (let i = 0; i < tabs.length; i++) {
+          const t = tabs[i];
+          if (
+            t.getAttribute('aria-selected') === 'true' ||
+            t.hasAttribute('active') ||
+            t.classList.contains('iron-selected') ||
+            t.classList.contains('active')
+          ) {
+            return i;
+          }
+        }
+        return 0;
+      }
 
+      // ---------- Target Collection (Panel-only vs Full-Screen 2D Sidebar Mode) ----------
+      function collectTargets(includeAllScreenElements) {
+        const dialog = findActiveDialog();
+        let scopeRoot;
+        if (dialog) {
+          scopeRoot = dialog.shadowRoot || dialog;
+        } else if (includeAllScreenElements) {
+          scopeRoot = document.documentElement;
+        } else {
+          scopeRoot = findActiveViewContainer();
+        }
+
+        const raw = [];
         walkShadowTree(scopeRoot, function(el) {
           if (!isInteractiveElement(el)) return;
           if (!isVisible(el)) return;
           const r = el.getBoundingClientRect();
-          // Skip giant full-screen wrappers
           if (r.width > window.innerWidth * 0.92 && r.height > window.innerHeight * 0.85) return;
-          // Skip top header tabs when navigating view content (Left/Right handles tabs!)
-          if (!dialog && r.top < 62 && r.height < 64) return;
+          if (!dialog && !includeAllScreenElements && r.top < 58 && r.height < 64) return;
           raw.push(el);
         }, function(el) {
+          if (includeAllScreenElements || dialog) return false;
           const tag = (el.tagName || '').toUpperCase();
-          return tag === 'HA-TABS' || tag === 'SL-TAB-GROUP' || tag === 'PAPER-TABS';
+          return tag === 'HA-TABS' || tag === 'SL-TAB-GROUP' || tag === 'PAPER-TABS' || tag === 'HA-SIDEBAR';
         });
 
-        // Deduplicate nearly identical overlapping rects (prefer deeper/leaf control)
+        // Deduplicate nearly identical overlapping rects (prefer deeper clickable or camera card)
         const deduped = [];
         for (let i = 0; i < raw.length; i++) {
           const el = raw[i];
           const r = el.getBoundingClientRect();
           let replaced = false;
-          let duplicate = false;
           for (let j = 0; j < deduped.length; j++) {
             const other = deduped[j];
             const or = other.getBoundingClientRect();
             const sameBox = (
-              Math.abs(r.left - or.left) <= 10 &&
-              Math.abs(r.top - or.top) <= 10 &&
-              Math.abs(r.width - or.width) <= 14 &&
-              Math.abs(r.height - or.height) <= 14
+              Math.abs(r.left - or.left) <= 12 &&
+              Math.abs(r.top - or.top) <= 12 &&
+              Math.abs(r.width - or.width) <= 16 &&
+              Math.abs(r.height - or.height) <= 16
             );
             if (sameBox) {
-              // Keep the deeper element (comes later in pre-order walk)
-              deduped[j] = el;
+              // Prefer camera wrapper or deeper control
+              if (!isCameraElement(other) || isCameraElement(el)) {
+                deduped[j] = el;
+              }
               replaced = true;
               break;
             }
           }
-          if (!replaced && !duplicate) {
-            deduped.push(el);
-          }
+          if (!replaced) deduped.push(el);
         }
 
-        // If an HA-CARD wrapper strictly encloses >=2 distinct inner buttons, drop the outer
-        // card wrapper so Up/Down focuses each button cleanly without redundant outer stop.
+        // Drop outer HA-CARD wrapper if it contains smaller non-camera buttons (unless it's a camera card!)
         const filtered = deduped.filter(function(el) {
-          if ((el.tagName || '').toUpperCase() !== 'HA-CARD') return true;
+          const tag = (el.tagName || '').toUpperCase();
+          if (tag !== 'HA-CARD' || isCameraElement(el)) return true;
           const cr = el.getBoundingClientRect();
-          let innerCount = 0;
           for (let k = 0; k < deduped.length; k++) {
             const o = deduped[k];
             if (o === el) continue;
             const r = o.getBoundingClientRect();
             if (r.left >= cr.left - 2 && r.right <= cr.right + 2 && r.top >= cr.top - 2 && r.bottom <= cr.bottom + 2) {
-              innerCount++;
-              if (innerCount >= 1) return false;
+              return false;
             }
           }
           return true;
         });
 
-        // Sort in natural visual reading order (top-to-bottom bands of 28px, left-to-right)
         const scrollY = getActiveScrollTop();
         filtered.sort(function(a, b) {
           const ra = a.getBoundingClientRect();
@@ -434,6 +607,85 @@ enum HAWebControllerJS {
         return filtered;
       }
 
+      // ---------- 2D Spatial Focus Navigation (Used When Sidebar Is Expanded) ----------
+      function moveSpatial(dir) {
+        const targets = collectTargets(true);
+        if (!targets.length) {
+          return JSON.stringify({ ok: false, label: '无可聚焦元素' });
+        }
+
+        if (!currentFocusEl || !currentFocusEl.isConnected || targets.indexOf(currentFocusEl) === -1) {
+          currentFocusEl = targets[0];
+          syncFocusRing(360);
+          return JSON.stringify({
+            ok: true,
+            mode: 'spatial',
+            label: getReadableLabel(currentFocusEl),
+            isSlider: isSlider(currentFocusEl)
+          });
+        }
+
+        const curRect = currentFocusEl.getBoundingClientRect();
+        const cx = curRect.left + curRect.width * 0.5;
+        const cy = curRect.top + curRect.height * 0.5;
+
+        let best = null;
+        let bestScore = Infinity;
+
+        for (let i = 0; i < targets.length; i++) {
+          const cand = targets[i];
+          if (cand === currentFocusEl) continue;
+          const r = cand.getBoundingClientRect();
+          const tx = r.left + r.width * 0.5;
+          const ty = r.top + r.height * 0.5;
+          const dx = tx - cx;
+          const dy = ty - cy;
+
+          let primary = 0;
+          let ortho = 0;
+          if (dir === 'left') {
+            if (dx >= -6) continue;
+            primary = -dx;
+            ortho = Math.abs(dy);
+          } else if (dir === 'right') {
+            if (dx <= 6) continue;
+            primary = dx;
+            ortho = Math.abs(dy);
+          } else if (dir === 'up') {
+            if (dy >= -6) continue;
+            primary = -dy;
+            ortho = Math.abs(dx);
+          } else if (dir === 'down') {
+            if (dy <= 6) continue;
+            primary = dy;
+            ortho = Math.abs(dx);
+          }
+
+          // Strongly favor aligned neighbors along the movement axis
+          const score = primary + ortho * 2.4;
+          if (score < bestScore) {
+            bestScore = score;
+            best = cand;
+          }
+        }
+
+        if (best) {
+          currentFocusEl = best;
+          try {
+            currentFocusEl.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+          } catch (e) {}
+          syncFocusRing(360);
+          return JSON.stringify({
+            ok: true,
+            mode: 'spatial',
+            label: getReadableLabel(currentFocusEl),
+            isSlider: isSlider(currentFocusEl)
+          });
+        }
+        return JSON.stringify({ ok: false, mode: 'spatial', label: getReadableLabel(currentFocusEl) });
+      }
+
+      // ---------- Scroll Helpers ----------
       function getScrollContainer() {
         const dialog = findActiveDialog();
         if (dialog) {
@@ -441,9 +693,7 @@ enum HAWebControllerJS {
           walkShadowTree(dialog.shadowRoot || dialog, function(el) {
             if (!scroller && el.scrollHeight > el.clientHeight + 20) {
               const cs = window.getComputedStyle(el);
-              if (cs && (cs.overflowY === 'auto' || cs.overflowY === 'scroll')) {
-                scroller = el;
-              }
+              if (cs && (cs.overflowY === 'auto' || cs.overflowY === 'scroll')) scroller = el;
             }
           });
           if (scroller) return scroller;
@@ -458,7 +708,133 @@ enum HAWebControllerJS {
         return (sc && typeof sc.scrollTop === 'number') ? sc.scrollTop : window.scrollY;
       }
 
-      // ---------- Dispatch Full Composed Pointer + Mouse Events ----------
+      // ---------- Full-Screen Camera Viewer & Mute Toggle ----------
+      function findDeepVideoIn(root) {
+        let vid = null;
+        if (!root) return null;
+        if ((root.tagName || '').toUpperCase() === 'VIDEO') return root;
+        walkShadowTree(root.shadowRoot || root, function(el) {
+          if (!vid && (el.tagName || '').toUpperCase() === 'VIDEO') {
+            vid = el;
+          }
+        });
+        return vid;
+      }
+
+      function openCameraFullScreen(cameraCard) {
+        // First trigger HA's native tap so the live camera stream starts / dialog opens
+        dispatchTap(cameraCard);
+
+        // Wait briefly for HA's more-info live camera stream (or use the card's own stream)
+        setTimeout(function() {
+          const dlg = findActiveDialog();
+          let streamHost = null;
+          if (dlg) {
+            walkShadowTree(dlg.shadowRoot || dlg, function(el) {
+              const t = (el.tagName || '').toUpperCase();
+              if (!streamHost && (t === 'HA-CAMERA-STREAM' || t === 'HA-HLS-PLAYER' || t === 'HA-WEB-RTC-PLAYER' || t === 'VIDEO')) {
+                streamHost = el;
+              }
+            });
+          }
+          if (!streamHost) {
+            walkShadowTree(cameraCard.shadowRoot || cameraCard, function(el) {
+              const t = (el.tagName || '').toUpperCase();
+              if (!streamHost && (t === 'HA-CAMERA-STREAM' || t === 'HA-HLS-PLAYER' || t === 'HA-WEB-RTC-PLAYER' || t === 'VIDEO' || t === 'IMG')) {
+                streamHost = el;
+              }
+            });
+          }
+          if (!streamHost) return;
+
+          // Build a true 100vw x 100vh cinema overlay over the HA dialog/stream
+          if (fullScreenCamOverlay) closeCameraFullScreen();
+
+          const overlay = document.createElement('div');
+          overlay.id = '__hatv_cam_fullscreen__';
+          overlay.style.cssText = [
+            'position: fixed',
+            'inset: 0',
+            'width: 100vw',
+            'height: 100vh',
+            'background: #000',
+            'z-index: 2147483640',
+            'display: flex',
+            'align-items: center',
+            'justify-content: center'
+          ].join(';');
+
+          fullScreenOrigParent = streamHost.parentNode;
+          fullScreenOrigNext = streamHost.nextSibling;
+          fullScreenOrigStyle = streamHost.style.cssText || '';
+          fullScreenStreamEl = streamHost;
+
+          streamHost.style.cssText = 'width: 100vw !important; height: 100vh !important; max-width: 100vw !important; max-height: 100vh !important; object-fit: contain !important; display: block !important;';
+          overlay.appendChild(streamHost);
+          document.documentElement.appendChild(overlay);
+          fullScreenCamOverlay = overlay;
+          hideRing('__hatv_focus_ring__');
+          hideRing('__hatv_hover_ring__');
+
+          // Ensure video inside plays cleanly
+          const vid = findDeepVideoIn(streamHost);
+          if (vid) {
+            vid.style.cssText = 'width: 100vw !important; height: 100vh !important; object-fit: contain !important; background: #000 !important;';
+            try { vid.play(); } catch (e) {}
+          }
+        }, 420);
+      }
+
+      function closeCameraFullScreen() {
+        if (!fullScreenCamOverlay) return false;
+        try {
+          if (fullScreenStreamEl && fullScreenOrigParent) {
+            fullScreenStreamEl.style.cssText = fullScreenOrigStyle;
+            if (fullScreenOrigNext && fullScreenOrigNext.parentNode === fullScreenOrigParent) {
+              fullScreenOrigParent.insertBefore(fullScreenStreamEl, fullScreenOrigNext);
+            } else {
+              fullScreenOrigParent.appendChild(fullScreenStreamEl);
+            }
+          }
+        } catch (e) {}
+        try { fullScreenCamOverlay.remove(); } catch (e) {}
+        fullScreenCamOverlay = null;
+        fullScreenStreamEl = null;
+        fullScreenOrigParent = null;
+        fullScreenOrigNext = null;
+        return true;
+      }
+
+      function toggleCameraMute() {
+        let vid = fullScreenStreamEl ? findDeepVideoIn(fullScreenStreamEl) : null;
+        if (!vid) {
+          const dlg = findActiveDialog();
+          if (dlg) vid = findDeepVideoIn(dlg);
+        }
+        if (!vid) {
+          // Search entire document for any playing video
+          walkShadowTree(document.documentElement, function(el) {
+            if (!vid && (el.tagName || '').toUpperCase() === 'VIDEO' && isVisible(el)) {
+              vid = el;
+            }
+          });
+        }
+        if (!vid) {
+          return JSON.stringify({ ok: false, muted: true, message: '当前画面无音频轨道' });
+        }
+        vid.muted = !vid.muted;
+        if (!vid.muted) {
+          vid.volume = 1.0;
+          try { vid.play(); } catch (e) {}
+        }
+        return JSON.stringify({
+          ok: true,
+          muted: vid.muted,
+          message: vid.muted ? '监控画面已静音' : '监控声音已开启'
+        });
+      }
+
+      // ---------- Event Dispatch & Slider Dragging ----------
       function dispatchTap(target, clientX, clientY) {
         if (!target) return;
         const r = target.getBoundingClientRect();
@@ -482,13 +858,9 @@ enum HAWebControllerJS {
           buttons: 1
         };
 
-        try {
-          target.dispatchEvent(new PointerEvent('pointerdown', Object.assign({ pointerId: 1, pointerType: 'touch', isPrimary: true }, baseInit)));
-        } catch (e) {}
+        try { target.dispatchEvent(new PointerEvent('pointerdown', Object.assign({ pointerId: 1, pointerType: 'touch', isPrimary: true }, baseInit))); } catch (e) {}
         target.dispatchEvent(new MouseEvent('mousedown', baseInit));
-        try {
-          target.dispatchEvent(new PointerEvent('pointerup', Object.assign({ pointerId: 1, pointerType: 'touch', isPrimary: true, buttons: 0 }, baseInit)));
-        } catch (e) {}
+        try { target.dispatchEvent(new PointerEvent('pointerup', Object.assign({ pointerId: 1, pointerType: 'touch', isPrimary: true, buttons: 0 }, baseInit))); } catch (e) {}
         target.dispatchEvent(new MouseEvent('mouseup', Object.assign({}, baseInit, { buttons: 0 })));
         target.dispatchEvent(new MouseEvent('click', Object.assign({}, baseInit, { buttons: 0 })));
       }
@@ -508,158 +880,261 @@ enum HAWebControllerJS {
           button: 0,
           buttons: 1
         };
-        try {
-          target.dispatchEvent(new PointerEvent('pointerdown', Object.assign({ pointerId: 1, pointerType: 'touch', isPrimary: true }, baseInit)));
-        } catch (e) {}
+        try { target.dispatchEvent(new PointerEvent('pointerdown', Object.assign({ pointerId: 1, pointerType: 'touch', isPrimary: true }, baseInit))); } catch (e) {}
         target.dispatchEvent(new MouseEvent('mousedown', baseInit));
         setTimeout(function() {
-          try {
-            target.dispatchEvent(new PointerEvent('pointerup', Object.assign({ pointerId: 1, pointerType: 'touch', isPrimary: true, buttons: 0 }, baseInit)));
-          } catch (e) {}
+          try { target.dispatchEvent(new PointerEvent('pointerup', Object.assign({ pointerId: 1, pointerType: 'touch', isPrimary: true, buttons: 0 }, baseInit))); } catch (e) {}
           target.dispatchEvent(new MouseEvent('mouseup', Object.assign({}, baseInit, { buttons: 0 })));
         }, 620);
       }
 
-      function nudgeSlider(el, delta) {
+      function dragSlider(el, delta) {
+        // Locate inner real slider node if wrapped
+        let sliderNode = el;
+        if (el.shadowRoot) {
+          const inner = el.shadowRoot.querySelector('[role="slider"], input[type="range"], ha-control-slider, ha-slider');
+          if (inner) sliderNode = inner;
+        }
+
         const key = delta > 0 ? 'ArrowRight' : 'ArrowLeft';
         const keyCode = delta > 0 ? 39 : 37;
-        el.dispatchEvent(new KeyboardEvent('keydown', { key: key, code: key, keyCode: keyCode, bubbles: true, composed: true }));
-        el.dispatchEvent(new KeyboardEvent('keyup', { key: key, code: key, keyCode: keyCode, bubbles: true, composed: true }));
-        // Also handle native range inputs or HA sliders exposing value/min/max
-        if (typeof el.value !== 'undefined' && !isNaN(Number(el.value))) {
-          const min = Number(el.min || 0);
-          const max = Number(el.max || 100);
-          const step = Number(el.step) || Math.max(1, Math.round((max - min) / 10));
-          const next = Math.min(max, Math.max(min, Number(el.value) + delta * step));
-          el.value = next;
-          el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-          el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-          el.dispatchEvent(new CustomEvent('value-changed', { detail: { value: next }, bubbles: true, composed: true }));
+        sliderNode.dispatchEvent(new KeyboardEvent('keydown', { key: key, code: key, keyCode: keyCode, bubbles: true, composed: true }));
+        sliderNode.dispatchEvent(new KeyboardEvent('keyup', { key: key, code: key, keyCode: keyCode, bubbles: true, composed: true }));
+
+        // Also compute ratio and fire direct pointer tap along track for HA custom sliders
+        const min = Number(sliderNode.getAttribute('aria-valuemin') ?? sliderNode.min ?? 0);
+        const max = Number(sliderNode.getAttribute('aria-valuemax') ?? sliderNode.max ?? 100);
+        const rawCur = sliderNode.getAttribute('aria-valuenow') ?? sliderNode.value;
+        const cur = (rawCur !== null && rawCur !== undefined && !isNaN(Number(rawCur))) ? Number(rawCur) : (min + max) * 0.5;
+        const step = Number(sliderNode.step) || Math.max(1, (max - min) * 0.1);
+        const nextVal = Math.min(max, Math.max(min, cur + delta * step));
+        const ratio = max > min ? (nextVal - min) / (max - min) : 0.5;
+
+        const r = sliderNode.getBoundingClientRect();
+        if (r.width > 10 && r.height > 10) {
+          const isVertical = r.height > r.width * 1.4;
+          const tapX = isVertical ? (r.left + r.width * 0.5) : (r.left + r.width * ratio);
+          const tapY = isVertical ? (r.bottom - r.height * ratio) : (r.top + r.height * 0.5);
+          dispatchTap(sliderNode, tapX, tapY);
         }
+
+        if (typeof sliderNode.value !== 'undefined') {
+          try {
+            sliderNode.value = nextVal;
+            sliderNode.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+            sliderNode.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+            sliderNode.dispatchEvent(new CustomEvent('value-changed', { detail: { value: nextVal }, bubbles: true, composed: true }));
+          } catch (e) {}
+        }
+
+        return Math.round(ratio * 100);
       }
 
-      // ---------- Public API on window.__HATV__ ----------
+      // ---------- Public Controller API on window.__HATV__ ----------
       window.__HATV__ = {
-        version: 2,
+        version: 3,
 
-        moveFocus: function(delta) {
-          hideRing('__hatv_hover_ring__');
-          const targets = collectTargets();
-          if (!targets.length) {
-            hideRing('__hatv_focus_ring__');
-            currentFocusEl = null;
-            focusIndex = -1;
-            return JSON.stringify({ ok: false, label: '当前页面无可聚焦控件', index: 0, total: 0 });
-          }
-
-          let idx = currentFocusEl ? targets.indexOf(currentFocusEl) : -1;
-          if (idx === -1) {
-            idx = delta >= 0 ? 0 : targets.length - 1;
-          } else {
-            idx = (idx + delta + targets.length) % targets.length;
-          }
-
-          focusIndex = idx;
-          currentFocusEl = targets[idx];
-          try {
-            currentFocusEl.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
-          } catch (e) {}
-          syncFocusRing(460);
-          return JSON.stringify({
-            ok: true,
-            label: getReadableLabel(currentFocusEl),
-            index: idx + 1,
-            total: targets.length,
-            isSlider: isSlider(currentFocusEl)
-          });
+        enforceLayout: function() {
+          injectShadowZeroMargin();
         },
 
-        switchTab: function(delta) {
+        isCameraFullScreen: function() {
+          return fullScreenCamOverlay !== null ? 'yes' : 'no';
+        },
+
+        // Unified D-Pad entry point: direction = 'up' | 'down' | 'left' | 'right'
+        dpad: function(dir) {
+          injectShadowZeroMargin();
           hideRing('__hatv_hover_ring__');
-          // If focused on a slider, Left/Right finely adjusts the slider instead!
-          if (currentFocusEl && currentFocusEl.isConnected && isSlider(currentFocusEl)) {
-            nudgeSlider(currentFocusEl, delta);
-            syncFocusRing(260);
-            return JSON.stringify({ ok: true, action: 'slider', label: getReadableLabel(currentFocusEl) });
+
+          // 1. Slider focus takeover: Left/Right ALWAYS drags the focused slider!
+          if ((dir === 'left' || dir === 'right') && currentFocusEl && currentFocusEl.isConnected && isSlider(currentFocusEl)) {
+            const pct = dragSlider(currentFocusEl, dir === 'right' ? 1 : -1);
+            syncFocusRing(280);
+            return JSON.stringify({
+              ok: true,
+              action: 'slider',
+              label: getReadableLabel(currentFocusEl) + ' · ' + pct + '%'
+            });
           }
 
-          const tabs = findLovelaceTabs();
-          if (tabs.length <= 1) {
-            return JSON.stringify({ ok: false, action: 'tab', label: '当前仪表盘仅 1 个标签页' });
+          // 2. If Sidebar is Expanded -> full 2D spatial navigation across ALL screen elements!
+          if (isSidebarExpanded() && !findActiveDialog()) {
+            return moveSpatial(dir);
           }
 
-          let activeIdx = -1;
-          for (let i = 0; i < tabs.length; i++) {
-            const t = tabs[i];
-            if (
-              t.getAttribute('aria-selected') === 'true' ||
-              t.hasAttribute('active') ||
-              t.classList.contains('iron-selected') ||
-              t.classList.contains('active')
-            ) {
-              activeIdx = i;
-              break;
+          // 3. Collapsed Sidebar Mode:
+          if (dir === 'up' || dir === 'down') {
+            const delta = dir === 'down' ? 1 : -1;
+            const targets = collectTargets(false);
+            if (!targets.length) {
+              hideRing('__hatv_focus_ring__');
+              currentFocusEl = null;
+              return JSON.stringify({ ok: false, label: '当前页面无可交互控件' });
             }
+
+            let idx = currentFocusEl ? targets.indexOf(currentFocusEl) : -1;
+            if (idx === -1) {
+              idx = delta > 0 ? 0 : targets.length - 1;
+            } else {
+              idx = (idx + delta + targets.length) % targets.length;
+            }
+
+            currentFocusEl = targets[idx];
+            try {
+              currentFocusEl.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+            } catch (e) {}
+            syncFocusRing(460);
+
+            const slider = isSlider(currentFocusEl);
+            const cam = isCameraElement(currentFocusEl);
+            let suffix = '';
+            if (slider) suffix = ' · 左右键拖动';
+            else if (cam) suffix = ' · 确认键全屏监控';
+            return JSON.stringify({
+              ok: true,
+              action: 'focus',
+              label: getReadableLabel(currentFocusEl) + ' (' + (idx + 1) + '/' + targets.length + ')' + suffix,
+              isSlider: slider
+            });
           }
-          if (activeIdx === -1) activeIdx = 0;
 
-          const nextIdx = (activeIdx + delta + tabs.length) % tabs.length;
-          const nextTab = tabs[nextIdx];
-          dispatchTap(nextTab);
-          if (typeof nextTab.click === 'function') {
-            try { nextTab.click(); } catch (e) {}
+          // Left / Right in Collapsed Sidebar Mode -> Lovelace Tabs + Leftmost -> Expand Sidebar Button!
+          const menuBtn = findMenuButton();
+          const tabs = findLovelaceTabs();
+          const focusedOnMenuBtn = (currentFocusEl && menuBtn && currentFocusEl === menuBtn);
+
+          if (dir === 'left') {
+            // If no tabs or already at leftmost tab (index 0), move focus to "Expand Sidebar" button!
+            if (tabs.length === 0 || getActiveTabIndex(tabs) === 0) {
+              if (menuBtn) {
+                currentFocusEl = menuBtn;
+                syncFocusRing(360);
+                return JSON.stringify({
+                  ok: true,
+                  action: 'sidebar_btn',
+                  label: '展开侧边栏（按确认键展开）'
+                });
+              }
+              return JSON.stringify({ ok: false, label: '已在最左侧标签页' });
+            }
+            // Otherwise switch to previous tab on the left
+            const prevIdx = getActiveTabIndex(tabs) - 1;
+            const prevTab = tabs[prevIdx];
+            dispatchTap(prevTab);
+            if (typeof prevTab.click === 'function') { try { prevTab.click(); } catch (e) {} }
+            currentFocusEl = null;
+            hideRing('__hatv_focus_ring__');
+            setTimeout(function() { window.__HATV__.dpad('down'); }, 300);
+            return JSON.stringify({
+              ok: true,
+              action: 'tab',
+              label: '标签页：' + (getReadableLabel(prevTab) || ('第 ' + (prevIdx + 1) + ' 页'))
+            });
           }
 
-          currentFocusEl = null;
-          focusIndex = -1;
-          hideRing('__hatv_focus_ring__');
-          setTimeout(function() {
-            window.__HATV__.moveFocus(1);
-          }, 320);
+          if (dir === 'right') {
+            // If currently focused on "Expand Sidebar" button, Right jumps back into leftmost tab & panel
+            if (focusedOnMenuBtn) {
+              currentFocusEl = null;
+              return window.__HATV__.dpad('down');
+            }
+            if (tabs.length <= 1) {
+              return JSON.stringify({ ok: false, label: '当前仅 1 个标签页' });
+            }
+            const curIdx = getActiveTabIndex(tabs);
+            const nextIdx = Math.min(tabs.length - 1, curIdx + 1);
+            if (nextIdx === curIdx) {
+              return JSON.stringify({ ok: false, label: '已在最右侧标签页' });
+            }
+            const nextTab = tabs[nextIdx];
+            dispatchTap(nextTab);
+            if (typeof nextTab.click === 'function') { try { nextTab.click(); } catch (e) {} }
+            currentFocusEl = null;
+            hideRing('__hatv_focus_ring__');
+            setTimeout(function() { window.__HATV__.dpad('down'); }, 300);
+            return JSON.stringify({
+              ok: true,
+              action: 'tab',
+              label: '标签页：' + (getReadableLabel(nextTab) || ('第 ' + (nextIdx + 1) + ' 页'))
+            });
+          }
 
-          return JSON.stringify({
-            ok: true,
-            action: 'tab',
-            label: getReadableLabel(nextTab) || ('标签页 ' + (nextIdx + 1)),
-            index: nextIdx + 1,
-            total: tabs.length
-          });
+          return JSON.stringify({ ok: false });
         },
 
         clickFocused: function() {
-          if (!currentFocusEl || !currentFocusEl.isConnected) {
-            const res = JSON.parse(this.moveFocus(1));
-            if (!res.ok) return JSON.stringify({ ok: false, isTextInput: false });
+          if (fullScreenCamOverlay) {
+            return toggleCameraMute();
           }
+          if (!currentFocusEl || !currentFocusEl.isConnected) {
+            const r = JSON.parse(this.dpad('down'));
+            if (!r.ok) return JSON.stringify({ ok: false, isTextInput: false });
+          }
+
           const target = currentFocusEl;
+          const wasSidebarOpen = isSidebarExpanded();
+
+          // Camera card -> click opens true full-screen camera view!
+          if (isCameraElement(target)) {
+            openCameraFullScreen(target);
+            return JSON.stringify({ ok: true, isCameraFullScreen: true, label: getReadableLabel(target) });
+          }
+
           dispatchTap(target);
-          syncFocusRing(360);
-          const inputEl = isTextInput(target) ? target : null;
-          if (inputEl) {
-            lastInputEl = inputEl;
+          if (typeof target.click === 'function' && (target.tagName || '').toUpperCase() === 'HA-MENU-BUTTON') {
+            try { target.click(); } catch (e) {}
+          }
+
+          // After clicking menu button or sidebar item, re-sync focus cleanly
+          setTimeout(function() {
+            const nowOpen = isSidebarExpanded();
+            if (!wasSidebarOpen && nowOpen) {
+              currentFocusEl = null;
+              window.__HATV__.dpad('down');
+            } else if (wasSidebarOpen && !nowOpen) {
+              currentFocusEl = null;
+              hideRing('__hatv_focus_ring__');
+            } else {
+              syncFocusRing(360);
+            }
+          }, 280);
+
+          if (isTextInput(target)) {
+            lastInputEl = target;
             return JSON.stringify({
               ok: true,
               isTextInput: true,
-              value: inputEl.value || '',
-              placeholder: inputEl.getAttribute('placeholder') || inputEl.getAttribute('aria-label') || ''
+              value: target.value || '',
+              placeholder: target.getAttribute('placeholder') || target.getAttribute('aria-label') || ''
             });
           }
           return JSON.stringify({ ok: true, isTextInput: false, label: getReadableLabel(target) });
         },
 
         holdFocused: function() {
-          if (!currentFocusEl || !currentFocusEl.isConnected) {
-            return JSON.stringify({ ok: false });
-          }
+          if (fullScreenCamOverlay) return JSON.stringify({ ok: false });
+          if (!currentFocusEl || !currentFocusEl.isConnected) return JSON.stringify({ ok: false });
           dispatchHold(currentFocusEl);
           setTimeout(function() {
-            // If hold opened a more-info dialog, automatically jump focus inside it!
             if (findActiveDialog()) {
               currentFocusEl = null;
-              window.__HATV__.moveFocus(1);
+              window.__HATV__.dpad('down');
             }
           }, 760);
           return JSON.stringify({ ok: true, label: getReadableLabel(currentFocusEl) });
+        },
+
+        // ---------- Cursor Mode (Mouse-Identical) ----------
+        enterCursorMode: function() {
+          hideRing('__hatv_focus_ring__');
+        },
+
+        exitCursorMode: function() {
+          hideRing('__hatv_hover_ring__');
+          if (currentFocusEl && currentFocusEl.isConnected) {
+            syncFocusRing(300);
+          }
         },
 
         cursorMove: function(x, y) {
@@ -668,19 +1143,19 @@ enum HAWebControllerJS {
           if (el) {
             const interactive = findNearestInteractive(el);
             if (interactive && isInteractiveElement(interactive) && isVisible(interactive)) {
-              showRing('__hatv_hover_ring__', interactive.getBoundingClientRect(), 'rgba(24,188,242,0.82)', 'rgba(24,188,242,0.08)', 'rgba(24,188,242,0.35)');
+              showRing('__hatv_hover_ring__', interactive.getBoundingClientRect(), 'rgba(24,188,242,0.85)', 'rgba(24,188,242,0.08)', 'rgba(24,188,242,0.38)');
             } else {
               hideRing('__hatv_hover_ring__');
             }
-            const mv = { bubbles: true, composed: true, view: window, clientX: x, clientY: y, buttons: dragTargetEl ? 1 : 0 };
+            const mv = { bubbles: true, composed: true, view: window, clientX: x, clientY: y, buttons: 0 };
             try { el.dispatchEvent(new PointerEvent('pointermove', Object.assign({ pointerId: 1, pointerType: 'mouse' }, mv))); } catch (e) {}
             el.dispatchEvent(new MouseEvent('mousemove', mv));
           } else {
             hideRing('__hatv_hover_ring__');
           }
 
-          // Gentle edge auto-scroll when cursor approaches top or bottom of screen
-          const edge = 76;
+          // Smooth edge auto-scroll in cursor mode
+          const edge = 72;
           if (y < edge) {
             const sc = getScrollContainer();
             if (sc) sc.scrollBy(0, -18);
@@ -691,9 +1166,16 @@ enum HAWebControllerJS {
         },
 
         cursorClick: function(x, y) {
+          if (fullScreenCamOverlay) {
+            return toggleCameraMute();
+          }
           const leaf = deepElementFromPoint(x, y);
           if (!leaf) return JSON.stringify({ ok: false, isTextInput: false });
           const target = isTextInput(leaf) ? leaf : (isSlider(leaf) ? leaf : findNearestInteractive(leaf));
+          if (isCameraElement(target)) {
+            openCameraFullScreen(target);
+            return JSON.stringify({ ok: true, isCameraFullScreen: true, label: getReadableLabel(target) });
+          }
           dispatchTap(target, x, y);
           if (isTextInput(target)) {
             lastInputEl = target;
@@ -715,6 +1197,10 @@ enum HAWebControllerJS {
           return JSON.stringify({ ok: true, label: getReadableLabel(target) });
         },
 
+        toggleCameraMute: function() {
+          return toggleCameraMute();
+        },
+
         scrollBy: function(dx, dy) {
           const sc = getScrollContainer();
           if (sc && typeof sc.scrollBy === 'function') {
@@ -722,12 +1208,26 @@ enum HAWebControllerJS {
           } else {
             window.scrollBy(dx, dy);
           }
+          if (currentFocusEl && currentFocusEl.isConnected) {
+            syncFocusRing(200);
+          }
         },
 
         closeTopDialogOrBack: function() {
+          // 1. Close full-screen camera overlay first
+          if (closeCameraFullScreen()) {
+            // Also dismiss underlying HA more-info dialog if open
+            const dlg = findActiveDialog();
+            if (dlg) {
+              dlg.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true, composed: true }));
+              window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true, composed: true }));
+            }
+            return 'camera_closed';
+          }
+
+          // 2. Close open HA dialog (more-info, etc.)
           const dlg = findActiveDialog();
           if (dlg) {
-            // Try clicking dialog close icon or dispatching Escape
             let closeBtn = null;
             walkShadowTree(dlg.shadowRoot || dlg, function(el) {
               if (closeBtn) return;
@@ -745,8 +1245,17 @@ enum HAWebControllerJS {
             }
             currentFocusEl = null;
             hideRing('__hatv_focus_ring__');
-            return 'closed';
+            return 'dialog_closed';
           }
+
+          // 3. Collapse sidebar if open
+          if (isSidebarExpanded()) {
+            this.toggleSidebar();
+            currentFocusEl = null;
+            hideRing('__hatv_focus_ring__');
+            return 'sidebar_closed';
+          }
+
           return 'none';
         },
 
@@ -782,13 +1291,13 @@ enum HAWebControllerJS {
             el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
             el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
           } catch (e) {}
-        },
-
-        hideRings: function() {
-          hideRing('__hatv_focus_ring__');
-          hideRing('__hatv_hover_ring__');
         }
       };
+
+      // Immediately enforce zero-margin layout once HA shadow DOM renders
+      injectShadowZeroMargin();
+      setTimeout(injectShadowZeroMargin, 600);
+      setTimeout(injectShadowZeroMargin, 1800);
     })();
     """#
 
@@ -796,7 +1305,6 @@ enum HAWebControllerJS {
         if let data = try? JSONSerialization.data(withJSONObject: [raw]),
            let arr = String(data: data, encoding: .utf8),
            arr.count >= 2 {
-            // Strip outer [ and ] to yield a 100% valid JS string literal
             return String(arr.dropFirst().dropLast())
         }
         return "\"\""
