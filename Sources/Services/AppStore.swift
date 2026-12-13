@@ -40,6 +40,7 @@ final class AppStore: ObservableObject {
 
     private let rest = HARestClient()
     private let ws = HAWebSocketClient()
+    private let authService = HAAuthService()
     private var refreshTimer: Timer?
     private var toastDismissTask: Task<Void, Never>?
     private let configStore = ConfigStore()
@@ -665,6 +666,44 @@ final class AppStore: ObservableObject {
         if config.isConfigured && connectionState == .disconnected {
             connect()
         }
+    }
+
+    // MARK: - Native Username/Password & QR Pairing Auth
+
+    /// Authenticate via Home Assistant username & password and auto-mint a 10-year token.
+    func loginWithPassword(url: String, username: String, password: String) async throws -> HAAuthResult {
+        let result = try await authService.login(
+            baseURLString: url,
+            username: username,
+            password: password
+        )
+        if case .success(let longLivedToken) = result {
+            applyPairedCredentials(url: url, token: longLivedToken)
+        }
+        return result
+    }
+
+    /// Finish a 2FA/MFA login flow and connect immediately.
+    func completeMFALogin(url: String, flowId: String, clientId: String, code: String) async throws {
+        guard let baseURL = ServerConfig(baseURLString: url).baseURL else {
+            throw HAAuthError.invalidURL
+        }
+        let token = try await authService.submitMFA(
+            baseURL: baseURL,
+            flowId: flowId,
+            clientId: clientId,
+            code: code
+        )
+        applyPairedCredentials(url: url, token: token)
+    }
+
+    /// Apply credentials received from iPhone QR pairing or password login and connect.
+    func applyPairedCredentials(url: String, token: String) {
+        config.baseURLString = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        config.token = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        saveConfig()
+        toast("登录凭据已同步，正在连接 Home Assistant…")
+        connect()
     }
 
     /// Fully reset the saved server configuration and live state.

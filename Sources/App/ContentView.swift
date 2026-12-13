@@ -66,6 +66,12 @@ struct ContentView: View {
                 store.autoConnectIfConfigured()
             }
         }
+        .onChange(of: store.connectionState) { oldValue, newValue in
+            // Automatically jump from Settings to Dashboard right after QR pairing or login succeeds!
+            if selectedTab == .settings && !oldValue.isConnected && newValue.isConnected {
+                selectedTab = .dashboard
+            }
+        }
         .fullScreenCover(
             isPresented: Binding(
                 get: { store.selectedDetailEntity != nil },
