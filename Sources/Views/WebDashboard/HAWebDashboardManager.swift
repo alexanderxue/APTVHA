@@ -59,7 +59,7 @@ final class HAWebDashboardManager: ObservableObject {
     private var loadedBaseURL: String?
     private var progressTimer: Timer?
     private var hudDismissTask: Task<Void, Never>?
-    private var lastCursorJSTime: CFTimeInterval = 0
+    private var lastCursorJSTime: TimeInterval = 0
 
     // MARK: - Lifecycle & Loading
 
@@ -118,7 +118,7 @@ final class HAWebDashboardManager: ObservableObject {
     // MARK: - Remote Actions (D-Pad Focus + Lovelace Tabs)
 
     func moveFocus(delta: Int) {
-        guard let webView else { return }
+        guard webView != nil else { return }
         if inputMode == .cursorOnly {
             moveCursor(by: CGSize(width: 0, height: CGFloat(delta) * 58))
             return
@@ -137,7 +137,7 @@ final class HAWebDashboardManager: ObservableObject {
     }
 
     func switchTab(delta: Int) {
-        guard let webView else { return }
+        guard webView != nil else { return }
         if inputMode == .cursorOnly {
             moveCursor(by: CGSize(width: CGFloat(delta) * 58, height: 0))
             return
@@ -160,7 +160,7 @@ final class HAWebDashboardManager: ObservableObject {
     }
 
     func performPrimarySelect() {
-        guard let webView else { return }
+        guard webView != nil else { return }
         if isCursorVisible || inputMode == .cursorOnly {
             flashCursorClick()
             let x = Int(cursorPosition.x.rounded())
@@ -176,7 +176,7 @@ final class HAWebDashboardManager: ObservableObject {
     }
 
     func performHoldSelect() {
-        guard let webView else { return }
+        guard webView != nil else { return }
         if isCursorVisible || inputMode == .cursorOnly {
             flashCursorClick()
             let x = Int(cursorPosition.x.rounded())
@@ -212,7 +212,7 @@ final class HAWebDashboardManager: ObservableObject {
         cursorPosition = CGPoint(x: nx, y: ny)
 
         // Throttle JS hover + edge auto-scroll dispatch to ~30Hz for silky 60fps UI cursor
-        let now = CACurrentMediaTime()
+        let now = Date().timeIntervalSinceReferenceDate
         if now - lastCursorJSTime >= 0.032 {
             lastCursorJSTime = now
             ensureRuntimeAndEval("window.__HATV__.cursorMove(\(Int(nx)), \(Int(ny)))")

@@ -22,6 +22,10 @@ struct SettingsView: View {
 
     var onEnterWebDashboard: (() -> Void)? = nil
 
+    init(onEnterWebDashboard: (() -> Void)? = nil) {
+        self.onEnterWebDashboard = onEnterWebDashboard
+    }
+
     @State private var loginMethod: TVLoginMethod = .qrPairing
 
     // Shared server URL

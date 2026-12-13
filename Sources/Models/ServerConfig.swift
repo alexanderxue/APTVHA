@@ -30,6 +30,17 @@ struct ServerConfig: Codable, Equatable {
     /// Web dashboard zoom scale (0.85 ... 1.35) for living-room readability.
     var webZoomScale: Double
 
+    enum CodingKeys: String, CodingKey {
+        case baseURLString
+        case token
+        case refreshIntervalSeconds
+        case showSensorsInRooms
+        case favoriteEntityIDs
+        case hiddenEntityIDs
+        case preferWebDashboard
+        case webZoomScale
+    }
+
     static let placeholderURL = "http://homeassistant.local:8123"
 
     init(

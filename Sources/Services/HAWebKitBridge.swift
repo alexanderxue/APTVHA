@@ -10,6 +10,7 @@
 import UIKit
 import Foundation
 import ObjectiveC
+import Darwin
 
 final class HAWebKitBridge {
     static let shared = HAWebKitBridge()
@@ -69,9 +70,10 @@ final class HAWebKitBridge {
             let initSel = NSSelectorFromString("initWithFrame:configuration:")
             let allocSel = NSSelectorFromString("alloc")
             if let allocObj = (cls as AnyObject).perform(allocSel)?.takeUnretainedValue(),
-               let method = allocObj.method(for: initSel) {
+               let rawMethod = class_getInstanceMethod(cls, initSel) {
+                let imp = method_getImplementation(rawMethod)
                 typealias InitFunc = @convention(c) (AnyObject, Selector, CGRect, AnyObject) -> AnyObject
-                let callable = unsafeBitCast(method, to: InitFunc.self)
+                let callable = unsafeBitCast(imp, to: InitFunc.self)
                 let initialized = callable(allocObj, initSel, frame, config)
                 view = (initialized as? UIView) ?? cls.init(frame: frame)
             } else {
@@ -113,10 +115,11 @@ final class HAWebKitBridge {
         let addSel = NSSelectorFromString("addUserScript:")
         guard
             let allocObj = (scriptClass as AnyObject).perform(allocSel)?.takeUnretainedValue(),
-            let method = allocObj.method(for: initSel)
+            let rawMethod = class_getInstanceMethod(scriptClass, initSel)
         else { return }
+        let imp = method_getImplementation(rawMethod)
         typealias InitScriptFunc = @convention(c) (AnyObject, Selector, NSString, Int, Bool) -> AnyObject
-        let callable = unsafeBitCast(method, to: InitScriptFunc.self)
+        let callable = unsafeBitCast(imp, to: InitScriptFunc.self)
         let scriptObj = callable(allocObj, initSel, source as NSString, injectionTime, forMainFrameOnly)
         if userContentController.responds(to: addSel) {
             _ = userContentController.perform(addSel, with: scriptObj)
@@ -165,7 +168,8 @@ final class HAWebKitBridge {
         completion: ((Any?, Error?) -> Void)? = nil
     ) {
         let sel = NSSelectorFromString("evaluateJavaScript:completionHandler:")
-        guard webView.responds(to: sel), let method = webView.method(for: sel) else {
+        guard webView.responds(to: sel),
+              let rawMethod = class_getInstanceMethod(type(of: webView), sel) else {
             completion?(nil, NSError(domain: "HAWebKitBridge", code: -1, userInfo: [NSLocalizedDescriptionKey: "evaluateJavaScript unavailable"]))
             return
         }
@@ -177,7 +181,8 @@ final class HAWebKitBridge {
             (@convention(block) (AnyObject?, NSError?) -> Void)?
         ) -> Void
 
-        let callable = unsafeBitCast(method, to: EvalFunc.self)
+        let imp = method_getImplementation(rawMethod)
+        let callable = unsafeBitCast(imp, to: EvalFunc.self)
         callable(webView, sel, script as NSString) { result, error in
             DispatchQueue.main.async {
                 completion?(result, error)
