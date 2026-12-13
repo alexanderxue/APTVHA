@@ -88,6 +88,7 @@ enum KeychainHelper {
     // MARK: - Typed helpers for the access token
 
     private static let tokenKey = "ha.accessToken"
+    private static let webTokensKey = "ha.webHassTokensJSON"
 
     static func saveToken(_ token: String) {
         _ = setString(token, forKey: tokenKey)
@@ -99,5 +100,14 @@ enum KeychainHelper {
 
     static func deleteToken() {
         _ = remove(forKey: tokenKey)
+        _ = remove(forKey: webTokensKey)
+    }
+
+    static func saveWebTokensJSON(_ json: String) {
+        _ = setString(json, forKey: webTokensKey)
+    }
+
+    static func loadWebTokensJSON() -> String? {
+        string(forKey: webTokensKey)
     }
 }

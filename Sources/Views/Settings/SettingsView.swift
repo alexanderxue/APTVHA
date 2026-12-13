@@ -20,6 +20,8 @@ struct SettingsView: View {
     @EnvironmentObject private var store: AppStore
     @StateObject private var pairingServer = PairingHTTPServer()
 
+    var onEnterWebDashboard: (() -> Void)? = nil
+
     @State private var loginMethod: TVLoginMethod = .qrPairing
 
     // Shared server URL
@@ -78,6 +80,16 @@ struct SettingsView: View {
                         }
 
                         Spacer()
+
+                        if store.config.isConfigured, let onEnterWebDashboard {
+                            Button {
+                                onEnterWebDashboard()
+                            } label: {
+                                Label("进入 HA 原生网页仪表盘", systemImage: "macwindow")
+                                    .font(.system(size: 22, weight: .bold, design: .rounded))
+                            }
+                            .buttonStyle(TVPillButtonStyle(accentColor: TVTheme.ecoGreen, isSelected: true))
+                        }
 
                         if store.connectionState.isConnected {
                             Button {

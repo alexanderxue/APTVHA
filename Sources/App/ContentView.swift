@@ -12,8 +12,69 @@ struct ContentView: View {
     @EnvironmentObject private var store: AppStore
     @State private var selectedTab: TVMainTab = .dashboard
     @State private var selectedRoomId: String?
+    @State private var showWebDashboard: Bool = true
+
+    private var shouldPresentWebDashboard: Bool {
+        store.config.isConfigured && store.config.preferWebDashboard && showWebDashboard
+    }
 
     var body: some View {
+        ZStack {
+            if shouldPresentWebDashboard {
+                HAWebDashboardScreen(
+                    onOpenSettings: {
+                        selectedTab = .settings
+                        showWebDashboard = false
+                    },
+                    onSwitchToNativeMode: {
+                        store.config.preferWebDashboard = false
+                        store.saveConfig()
+                        showWebDashboard = false
+                        selectedTab = .dashboard
+                    }
+                )
+            } else {
+                nativeTabShell
+            }
+
+            TVToastOverlay(message: store.toastMessage)
+        }
+        .onAppear {
+            if !store.config.isConfigured {
+                showWebDashboard = false
+                selectedTab = .settings
+            } else {
+                showWebDashboard = store.config.preferWebDashboard
+                store.autoConnectIfConfigured()
+            }
+        }
+        .onChange(of: store.connectionState) { oldValue, newValue in
+            // Right after QR pairing or password login succeeds on Settings,
+            // jump straight into the user's real Home Assistant Web Dashboard!
+            if selectedTab == .settings && !oldValue.isConnected && newValue.isConnected {
+                if store.config.preferWebDashboard {
+                    showWebDashboard = true
+                } else {
+                    selectedTab = .dashboard
+                }
+            }
+        }
+        .fullScreenCover(
+            isPresented: Binding(
+                get: { store.selectedDetailEntity != nil },
+                set: { if !$0 { store.selectedDetailEntityId = nil } }
+            )
+        ) {
+            if let entity = store.selectedDetailEntity {
+                EntityDetailSheet(entity: entity) {
+                    store.selectedDetailEntityId = nil
+                }
+                .environmentObject(store)
+            }
+        }
+    }
+
+    private var nativeTabShell: some View {
         ZStack {
             TVAmbientBackground()
 
@@ -50,39 +111,17 @@ struct ContentView: View {
                     }
                     .tag(TVMainTab.cameras)
 
-                SettingsView()
-                    .tabItem {
-                        Label("设置", systemImage: "gearshape.fill")
+                SettingsView(
+                    onEnterWebDashboard: {
+                        store.config.preferWebDashboard = true
+                        store.saveConfig()
+                        showWebDashboard = true
                     }
-                    .tag(TVMainTab.settings)
-            }
-
-            TVToastOverlay(message: store.toastMessage)
-        }
-        .onAppear {
-            if !store.config.isConfigured {
-                selectedTab = .settings
-            } else {
-                store.autoConnectIfConfigured()
-            }
-        }
-        .onChange(of: store.connectionState) { oldValue, newValue in
-            // Automatically jump from Settings to Dashboard right after QR pairing or login succeeds!
-            if selectedTab == .settings && !oldValue.isConnected && newValue.isConnected {
-                selectedTab = .dashboard
-            }
-        }
-        .fullScreenCover(
-            isPresented: Binding(
-                get: { store.selectedDetailEntity != nil },
-                set: { if !$0 { store.selectedDetailEntityId = nil } }
-            )
-        ) {
-            if let entity = store.selectedDetailEntity {
-                EntityDetailSheet(entity: entity) {
-                    store.selectedDetailEntityId = nil
+                )
+                .tabItem {
+                    Label("设置", systemImage: "gearshape.fill")
                 }
-                .environmentObject(store)
+                .tag(TVMainTab.settings)
             }
         }
     }

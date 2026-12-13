@@ -192,6 +192,24 @@ struct HAAuthService {
             throw HAAuthError.tokenExchangeFailed("响应缺少 access_token")
         }
 
+        // Persist full OAuth hassTokens JSON so the embedded WKWebView auto-authenticates
+        // directly into the user's real Home Assistant Lovelace web dashboard!
+        let expiresIn = (json["expires_in"] as? Double) ?? 1800.0
+        let refreshToken = (json["refresh_token"] as? String) ?? ""
+        let expiresMs = Int64((Date().timeIntervalSince1970 + expiresIn) * 1000.0)
+        let webTokens: [String: Any] = [
+            "hassUrl": normalizedBaseString(baseURL),
+            "clientId": clientId,
+            "expires": expiresMs,
+            "refresh_token": refreshToken,
+            "access_token": shortToken,
+            "token_type": "Bearer"
+        ]
+        if let webData = try? JSONSerialization.data(withJSONObject: webTokens),
+           let webJSON = String(data: webData, encoding: .utf8) {
+            KeychainHelper.saveWebTokensJSON(webJSON)
+        }
+
         // Automatically mint a 10-year Long-Lived Access Token over WebSocket.
         // If minting fails for any reason, gracefully fall back to the short-lived token.
         if let longLived = await mintLongLivedToken(baseURL: baseURL, shortLivedAccessToken: shortToken) {

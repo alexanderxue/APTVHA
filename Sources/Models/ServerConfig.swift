@@ -25,6 +25,10 @@ struct ServerConfig: Codable, Equatable {
     var favoriteEntityIDs: [String]
     /// Entity IDs the user has hidden from all lists.
     var hiddenEntityIDs: [String]
+    /// Whether to display the full real Home Assistant Lovelace web dashboard (default true).
+    var preferWebDashboard: Bool
+    /// Web dashboard zoom scale (0.85 ... 1.35) for living-room readability.
+    var webZoomScale: Double
 
     static let placeholderURL = "http://homeassistant.local:8123"
 
@@ -34,7 +38,9 @@ struct ServerConfig: Codable, Equatable {
         refreshIntervalSeconds: Int = 30,
         showSensorsInRooms: Bool = false,
         favoriteEntityIDs: [String] = [],
-        hiddenEntityIDs: [String] = []
+        hiddenEntityIDs: [String] = [],
+        preferWebDashboard: Bool = true,
+        webZoomScale: Double = 1.0
     ) {
         self.baseURLString = baseURLString
         self.token = token
@@ -42,6 +48,20 @@ struct ServerConfig: Codable, Equatable {
         self.showSensorsInRooms = showSensorsInRooms
         self.favoriteEntityIDs = favoriteEntityIDs
         self.hiddenEntityIDs = hiddenEntityIDs
+        self.preferWebDashboard = preferWebDashboard
+        self.webZoomScale = webZoomScale
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.baseURLString = try c.decodeIfPresent(String.self, forKey: .baseURLString) ?? ServerConfig.placeholderURL
+        self.token = try c.decodeIfPresent(String.self, forKey: .token) ?? ""
+        self.refreshIntervalSeconds = try c.decodeIfPresent(Int.self, forKey: .refreshIntervalSeconds) ?? 30
+        self.showSensorsInRooms = try c.decodeIfPresent(Bool.self, forKey: .showSensorsInRooms) ?? false
+        self.favoriteEntityIDs = try c.decodeIfPresent([String].self, forKey: .favoriteEntityIDs) ?? []
+        self.hiddenEntityIDs = try c.decodeIfPresent([String].self, forKey: .hiddenEntityIDs) ?? []
+        self.preferWebDashboard = try c.decodeIfPresent(Bool.self, forKey: .preferWebDashboard) ?? true
+        self.webZoomScale = try c.decodeIfPresent(Double.self, forKey: .webZoomScale) ?? 1.0
     }
 
     /// Default configuration used on first launch.
