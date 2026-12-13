@@ -195,12 +195,12 @@ final class HAWebDashboardManager: ObservableObject {
 
     func handleTouchpadPan(translation: CGSize) {
         if inputMode == .scroll {
-            scrollPage(dx: -translation.x * 1.6, dy: -translation.y * 1.6)
+            scrollPage(dx: -translation.width * 1.6, dy: -translation.height * 1.6)
             return
         }
         // In hybrid or cursorOnly mode, touching/swiping the Siri Remote touchpad
         // immediately wakes the smooth glowing virtual cursor!
-        moveCursor(by: CGSize(width: translation.x * 1.35, height: translation.y * 1.35))
+        moveCursor(by: CGSize(width: translation.width * 1.35, height: translation.height * 1.35))
     }
 
     func moveCursor(by delta: CGSize) {
