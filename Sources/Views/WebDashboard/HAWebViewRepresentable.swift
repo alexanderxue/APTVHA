@@ -2,16 +2,16 @@
 //  HAWebViewRepresentable.swift
 //  HomeAssistantTV
 //
-//  GCEventViewController hosting the embedded WKWebView with standard tvOS
-//  framing (black margin rollback for full sidebar/tab compatibility) and
-//  exact button mapping:
+//  GCEventViewController hosting the embedded WKWebView:
 //    - D-Pad Mode (default):
-//        * Up/Down/Left/Right = Lovelace focus / tab / slider / 2D sidebar nav
-//        * Touchpad pan = smooth vertical scrolling
+//        * Touchpad pan gesture COMPLETELY DISABLED (zero accidental scroll!)
+//        * Up/Down/Left/Right = HA focus / tab / 2D sidebar nav
+//        * When focused on a slider (curtain/light bar): holding Left/Right smoothly
+//          previews target value and commits ONCE on button release!
 //        * Select short = click; Select long (>=0.5s) = fine-control popup
 //        * Play/Pause short = Quick Bar; Play/Pause long (>=0.5s) = enter Cursor Mode
 //    - Cursor Mode (desktop mouse):
-//        * Touchpad pan = instant 60fps desktop arrow cursor
+//        * Touchpad pan gesture ENABLED -> instant 60fps desktop mouse cursor
 //        * Play/Pause short = left click; Play/Pause long (>=0.5s) = fine-control popup
 //        * Menu (Exit) = exit Cursor Mode back to D-Pad Mode
 //        * Select & D-Pad arrows = completely disabled
@@ -43,6 +43,10 @@ final class HAWebViewController: GCEventViewController, UIGestureRecognizerDeleg
 
     private var playPauseHoldTimer: Timer?
     private var didTriggerPlayPauseHold = false
+
+    // Continuous hold-to-adjust slider timer (Left/Right when focused on slider)
+    private var sliderHoldTimer: Timer?
+    private var isDraggingSliderHold = false
 
     init(manager: HAWebDashboardManager) {
         self.manager = manager
@@ -113,7 +117,8 @@ final class HAWebViewController: GCEventViewController, UIGestureRecognizerDeleg
 
         let active = isWebControlActive
         controllerUserInteractionEnabled = !active
-        panGesture?.isEnabled = active
+        // STRICTLY disable touchpad pan in D-Pad Mode to prevent accidental scrolls!
+        panGesture?.isEnabled = active && manager.isCursorMode
 
         if active {
             if !isFirstResponder && canBecomeFirstResponder {
@@ -129,15 +134,15 @@ final class HAWebViewController: GCEventViewController, UIGestureRecognizerDeleg
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         if gestureRecognizer === panGesture {
-            return isWebControlActive
+            return isWebControlActive && manager.isCursorMode
         }
         return true
     }
 
-    // MARK: - Touchpad Pan (D-Pad Mode = Vertical Scroll, Cursor Mode = Desktop Mouse Move)
+    // MARK: - Touchpad Pan (Cursor Mode ONLY)
 
     @objc private func handleTouchpadPan(_ gesture: UIPanGestureRecognizer) {
-        guard isWebControlActive else { return }
+        guard isWebControlActive, manager.isCursorMode else { return }
         let delta = gesture.translation(in: view)
         gesture.setTranslation(.zero, in: view)
         if abs(delta.x) > 0.2 || abs(delta.y) > 0.2 {
@@ -165,30 +170,39 @@ final class HAWebViewController: GCEventViewController, UIGestureRecognizerDeleg
             case .leftArrow:
                 handled = true
                 if !manager.isCursorMode {
-                    manager.handleDPad("left")
+                    if manager.isFocusedOnSlider {
+                        beginSliderHold(delta: -1)
+                    } else {
+                        manager.handleDPad("left")
+                    }
                 }
 
             case .rightArrow:
                 handled = true
                 if !manager.isCursorMode {
-                    manager.handleDPad("right")
+                    if manager.isFocusedOnSlider {
+                        beginSliderHold(delta: 1)
+                    } else {
+                        manager.handleDPad("right")
+                    }
                 }
 
             case .upArrow:
                 handled = true
                 if !manager.isCursorMode {
+                    cancelSliderHold(commit: false)
                     manager.handleDPad("up")
                 }
 
             case .downArrow:
                 handled = true
                 if !manager.isCursorMode {
+                    cancelSliderHold(commit: false)
                     manager.handleDPad("down")
                 }
 
             case .select:
                 handled = true
-                // In Cursor Mode, Select is intentionally disabled per user spec!
                 if !manager.isCursorMode {
                     didTriggerSelectHold = false
                     selectHoldTimer?.invalidate()
@@ -210,10 +224,8 @@ final class HAWebViewController: GCEventViewController, UIGestureRecognizerDeleg
                         guard let self else { return }
                         self.didTriggerPlayPauseHold = true
                         if self.manager.isCursorMode {
-                            // Cursor Mode: Long-press Play/Pause -> open fine-control more-info dialog!
                             self.manager.performCursorHold()
                         } else {
-                            // D-Pad Mode: Long-press Play/Pause -> enter Cursor Mode!
                             self.manager.enterCursorMode()
                         }
                     }
@@ -221,6 +233,7 @@ final class HAWebViewController: GCEventViewController, UIGestureRecognizerDeleg
 
             case .menu:
                 handled = true
+                cancelSliderHold(commit: false)
                 manager.handleMenuPress()
 
             default:
@@ -247,7 +260,14 @@ final class HAWebViewController: GCEventViewController, UIGestureRecognizerDeleg
             }
 
             switch press.type {
-            case .leftArrow, .rightArrow, .upArrow, .downArrow, .menu:
+            case .leftArrow, .rightArrow:
+                handled = true
+                if isDraggingSliderHold {
+                    // Commit the final accumulated slider target ONCE on key release!
+                    cancelSliderHold(commit: true)
+                }
+
+            case .upArrow, .downArrow, .menu:
                 handled = true
 
             case .select:
@@ -267,10 +287,8 @@ final class HAWebViewController: GCEventViewController, UIGestureRecognizerDeleg
                     if manager.isCameraFullScreen {
                         manager.toggleCameraMute()
                     } else if manager.isCursorMode {
-                        // Cursor Mode: Short-press Play/Pause -> exact mouse click at cursor tip!
                         manager.performCursorClick()
                     } else {
-                        // D-Pad Mode: Short-press Play/Pause -> Quick Bar
                         manager.showQuickBar.toggle()
                     }
                 }
@@ -291,6 +309,32 @@ final class HAWebViewController: GCEventViewController, UIGestureRecognizerDeleg
         super.pressesCancelled(presses, with: event)
     }
 
+    // MARK: - Hold-to-Adjust Slider Timing
+
+    private func beginSliderHold(delta: Int) {
+        cancelSliderHold(commit: false)
+        isDraggingSliderHold = true
+        // Immediate 5% visual step on initial press
+        manager.sliderPreviewStep(delta: delta, stepPct: 5)
+        // Continuous ramp while held down (5% every 95ms -> ~0 to 100% in ~1.8s)
+        sliderHoldTimer = Timer.scheduledTimer(withTimeInterval: 0.095, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isDraggingSliderHold else { return }
+                self.manager.sliderPreviewStep(delta: delta, stepPct: 5)
+            }
+        }
+    }
+
+    private func cancelSliderHold(commit: Bool) {
+        sliderHoldTimer?.invalidate()
+        sliderHoldTimer = nil
+        let wasDragging = isDraggingSliderHold
+        isDraggingSliderHold = false
+        if commit && wasDragging {
+            manager.sliderCommitFinalValue()
+        }
+    }
+
     private func cancelTimers() {
         selectHoldTimer?.invalidate()
         selectHoldTimer = nil
@@ -298,5 +342,6 @@ final class HAWebViewController: GCEventViewController, UIGestureRecognizerDeleg
         playPauseHoldTimer?.invalidate()
         playPauseHoldTimer = nil
         didTriggerPlayPauseHold = false
+        cancelSliderHold(commit: false)
     }
 }

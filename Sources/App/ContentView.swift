@@ -31,6 +31,7 @@ struct ContentView: View {
                         store.saveConfig()
                         showWebDashboard = false
                         selectedTab = .dashboard
+                        store.autoConnectIfConfigured()
                     }
                 )
             } else {
@@ -45,7 +46,11 @@ struct ContentView: View {
                 selectedTab = .settings
             } else {
                 showWebDashboard = store.config.preferWebDashboard
-                store.autoConnectIfConfigured()
+                // Only run the native background WebSocket when in Native Mode so Web Dashboard
+                // has 100% of Apple TV's memory, sockets & decoder resources for live cameras!
+                if !store.config.preferWebDashboard {
+                    store.autoConnectIfConfigured()
+                }
             }
         }
         .onChange(of: store.connectionState) { oldValue, newValue in

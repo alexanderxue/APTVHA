@@ -2,17 +2,21 @@
 //  HAWebControllerJS.swift
 //  HomeAssistantTV
 //
-//  Precision JavaScript engine (v4) tailored for Home Assistant Lovelace on Apple TV,
-//  including dedicated support for custom cards (jia-lights-card 5px .lt-slider,
-//  jia-cover-card #winBox drag, jia-device-card, webrtc-camera, frigate-card,
-//  button-card, mushroom cards, and standard HA Tile/Slider components).
+//  JavaScript engine (v5) for Home Assistant Lovelace on Apple TV:
+//    1. Native HA sidebar/header layout (stops forcing always_hidden overlay).
+//    2. Hold-to-adjust sliders (JiaLightsCard 5px .lt-slider, JiaCoverCard #winBox,
+//       standard HA sliders): smoothly previews locally during Left/Right hold and
+//       commits ONE final service call on release so physical devices never bounce back.
+//    3. Full HA 2026 sidebar navigation (ha-md-list-item + inner <a href>.click()).
+//    4. Pixel-accurate desktop mouse clicks via normalized (0..1) -> CSS viewport coords.
+//    5. Zero background timers or layout thrashing so live WebRTC/HLS cameras stay rock-solid.
 //
 
 import Foundation
 
 enum HAWebControllerJS {
 
-    // MARK: - DocumentStart Auto-Auth & Collapsed Sidebar Bootstrap
+    // MARK: - DocumentStart Auto-Auth (Preserves Native Sidebar Layout)
 
     static func autoAuthScript(baseURL: String, token: String, webTokensJSON: String?) -> String {
         let normalizedURL: String = {
@@ -56,26 +60,32 @@ enum HAWebControllerJS {
                 window.localStorage.setItem('hassTokens', payload);
               }
             }
-            // Start with sidebar collapsed cleanly (keeping default safe-area framing)
-            window.localStorage.setItem('dockedSidebar', '"always_hidden"');
+            // One-time cleanup: undo v3/v4 forced "always_hidden" so native HA sidebar layout is restored
+            if (!window.localStorage.getItem('__hatv_sidebar_restored_v5')) {
+              if (window.localStorage.getItem('dockedSidebar') === '"always_hidden"') {
+                window.localStorage.removeItem('dockedSidebar');
+              }
+              window.localStorage.setItem('__hatv_sidebar_restored_v5', '1');
+            }
           } catch (e) {}
         })();
         """
     }
 
-    // MARK: - Full Shadow-DOM Remote & Desktop Mouse Runtime (v4)
+    // MARK: - Full Shadow-DOM Remote & Desktop Mouse Runtime (v5)
 
     static let runtimeScript: String = #"""
     (function() {
-      if (window.__HATV__ && window.__HATV__.version === 4) return;
+      if (window.__HATV__ && window.__HATV__.version === 5) return;
 
       const INTERACTIVE_TAGS = new Set([
         'BUTTON', 'A', 'INPUT', 'SELECT', 'TEXTAREA',
         'HA-ICON-BUTTON', 'HA-BUTTON', 'HA-SWITCH', 'HA-CONTROL-SWITCH',
         'HA-CONTROL-BUTTON', 'HA-CONTROL-SLIDER', 'HA-SLIDER', 'MD-SLIDER',
         'HA-CONTROL-CIRCULAR-SLIDER', 'HA-TILE-ICON', 'HA-TILE-INFO',
-        'HA-CHIP', 'HA-ASSIST-CHIP', 'HA-MENU-BUTTON', 'HA-LIST-ITEM',
-        'MD-LIST-ITEM', 'PAPER-ICON-BUTTON', 'PAPER-ITEM', 'PAPER-TAB',
+        'HA-CHIP', 'HA-ASSIST-CHIP', 'HA-MENU-BUTTON',
+        'HA-MD-LIST-ITEM', 'HA-LIST-ITEM', 'MD-LIST-ITEM',
+        'PAPER-ICON-BUTTON', 'PAPER-ITEM', 'PAPER-TAB',
         'SL-TAB', 'HA-TAB', 'HUI-GENERIC-ENTITY-ROW', 'MWC-BUTTON',
         'MWC-ICON-BUTTON', 'MD-FILLED-BUTTON', 'MD-TEXT-BUTTON', 'SL-BUTTON',
         'MUSHROOM-BUTTON', 'MUSHROOM-SHAPE-ICON', 'HA-CONTROL-NUMBER-BUTTONS',
@@ -96,13 +106,21 @@ enum HAWebControllerJS {
       let lastInputEl = null;
       let syncRafId = 0;
       let syncUntil = 0;
+
+      // Active slider hold preview state (commits ONLY on key release!)
+      let sliderPreviewEl = null;
+      let sliderPreviewVal = null;
+      let sliderPreviewMin = 0;
+      let sliderPreviewMax = 100;
+
+      // Full-screen camera state
       let fullScreenCamOverlay = null;
       let fullScreenOrigParent = null;
       let fullScreenOrigNext = null;
       let fullScreenOrigStyle = '';
       let fullScreenStreamEl = null;
 
-      // ---------- Focus Ring (D-Pad Mode ONLY; never shown in Cursor Mode!) ----------
+      // ---------- Focus Ring (D-Pad Mode ONLY) ----------
       function ensureFocusRing(borderColor, bgColor, shadowColor) {
         let el = document.getElementById('__hatv_focus_ring__');
         if (!el && document.documentElement) {
@@ -152,7 +170,6 @@ enum HAWebControllerJS {
               const glow = slider ? 'rgba(255,194,71,0.78)' : 'rgba(24,188,242,0.72)';
               const ring = ensureFocusRing(border, bg, glow);
               if (ring) {
-                // Give ultra-thin 5px sliders (like .lt-slider) generous vertical highlight padding
                 const padX = 5;
                 const padY = r.height < 14 ? 8 : 4;
                 ring.style.left = Math.max(0, r.left - padX) + 'px';
@@ -229,7 +246,6 @@ enum HAWebControllerJS {
       function isVisible(el) {
         if (!el || !el.isConnected) return false;
         const r = el.getBoundingClientRect();
-        // Allow thin horizontal range sliders (e.g., JiaLightsCard .lt-slider has height: 5px!)
         const minH = isRangeInput(el) || (el.classList && el.classList.contains('lt-slider')) ? 2 : 12;
         if (r.width < 12 || r.height < minH) return false;
         if (r.right <= 0 || r.bottom <= 0 || r.left >= window.innerWidth + 20) return false;
@@ -280,8 +296,6 @@ enum HAWebControllerJS {
         const role = (el.getAttribute('role') || '').toLowerCase();
         if (INTERACTIVE_ROLES.has(role)) return true;
         if (el.hasAttribute('tabindex') && el.getAttribute('tabindex') !== '-1') return true;
-
-        // Custom Jia cards & generic HA clickable attributes/classes
         if (
           el.hasAttribute('data-toggle') ||
           el.hasAttribute('data-more') ||
@@ -289,7 +303,8 @@ enum HAWebControllerJS {
           el.hasAttribute('data-scene-idx') ||
           el.hasAttribute('data-entity') ||
           el.hasAttribute('data-pos') ||
-          el.hasAttribute('data-act')
+          el.hasAttribute('data-act') ||
+          el.hasAttribute('href')
         ) {
           return true;
         }
@@ -309,6 +324,17 @@ enum HAWebControllerJS {
           if (cs && cs.cursor === 'pointer') return true;
         }
         return false;
+      }
+
+      function findNearestClickable(el) {
+        let cur = el;
+        let steps = 0;
+        while (cur && steps < 14) {
+          steps++;
+          if (isInteractiveElement(cur)) return cur;
+          cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host);
+        }
+        return el;
       }
 
       function getReadableLabel(el) {
@@ -350,7 +376,6 @@ enum HAWebControllerJS {
         return (el.tagName || '控件').toLowerCase();
       }
 
-      // Extract Home Assistant entityId for instant native more-info popup on long-press!
       function extractEntityId(el) {
         let cur = el;
         let steps = 0;
@@ -375,16 +400,13 @@ enum HAWebControllerJS {
         const entityId = extractEntityId(el);
         if (!entityId) return false;
         const ha = document.querySelector('home-assistant');
-        const target = ha || window;
-        target.dispatchEvent(new CustomEvent('hass-more-info', {
-          bubbles: true,
-          composed: true,
-          detail: { entityId: entityId }
+        (ha || window).dispatchEvent(new CustomEvent('hass-more-info', {
+          bubbles: true, composed: true, detail: { entityId: entityId }
         }));
         return true;
       }
 
-      // ---------- Structural Finders (Sidebar / Drawer / Menu Button / Dialog / Tabs) ----------
+      // ---------- Structural Finders ----------
       function findHomeAssistantMain() {
         const ha = document.querySelector('home-assistant');
         return ha && ha.shadowRoot ? ha.shadowRoot.querySelector('home-assistant-main') : null;
@@ -405,14 +427,14 @@ enum HAWebControllerJS {
 
       function isSidebarExpanded() {
         const drawer = findDrawer();
-        if (drawer) {
-          if (drawer.open === true || drawer.hasAttribute('open')) return true;
+        if (drawer && (drawer.open === true || drawer.hasAttribute('open'))) {
+          return true;
         }
         let expanded = false;
         walkShadowTree(document.documentElement, function(el) {
           if ((el.tagName || '').toUpperCase() === 'HA-SIDEBAR') {
             const r = el.getBoundingClientRect();
-            // Sidebar is genuinely open when its right edge is well inside the viewport
+            // Docked or open sidebar visible at > 100px width
             if (r.width >= 100 && r.right >= 100 && r.left >= -20) {
               expanded = true;
             }
@@ -427,35 +449,23 @@ enum HAWebControllerJS {
         const drawer = findDrawer();
         const menuBtn = findMenuButton();
 
-        // 1. Click the inner ha-icon-button inside ha-menu-button if present
         if (menuBtn) {
           const innerBtn = menuBtn.shadowRoot && menuBtn.shadowRoot.querySelector('ha-icon-button, button');
-          if (innerBtn) {
-            dispatchTap(innerBtn);
-          }
-          menuBtn.dispatchEvent(new CustomEvent('hass-toggle-menu', { bubbles: true, composed: true }));
-        }
-
-        // 2. Also fire hass-toggle-menu directly on home-assistant-main
-        if (main) {
+          if (innerBtn) performNativeClick(innerBtn);
+          else menuBtn.dispatchEvent(new CustomEvent('hass-toggle-menu', { bubbles: true, composed: true }));
+        } else if (main) {
           main.dispatchEvent(new CustomEvent('hass-toggle-menu', { bubbles: true, composed: true }));
         }
 
-        // 3. Verify after 80ms; if HA's drawer still didn't flip (e.g. narrow/always_hidden quirk),
-        //    drive ha-drawer.open & main._drawerOpen directly!
         setTimeout(function() {
           if (isSidebarExpanded() === wasOpen && drawer) {
             try {
               drawer.open = !wasOpen;
-              if (!wasOpen) {
-                drawer.setAttribute('open', '');
-              } else {
-                drawer.removeAttribute('open');
-              }
+              if (!wasOpen) drawer.setAttribute('open', '');
+              else drawer.removeAttribute('open');
             } catch (e) {}
           }
         }, 90);
-
         return !wasOpen;
       }
 
@@ -463,9 +473,7 @@ enum HAWebControllerJS {
         let btn = null;
         walkShadowTree(document.documentElement, function(el) {
           if (btn) return;
-          if ((el.tagName || '').toUpperCase() === 'HA-MENU-BUTTON' && isVisible(el)) {
-            btn = el;
-          }
+          if ((el.tagName || '').toUpperCase() === 'HA-MENU-BUTTON' && isVisible(el)) btn = el;
         });
         if (!btn) {
           const huiRoot = findHuiRoot();
@@ -475,7 +483,7 @@ enum HAWebControllerJS {
               const tag = (el.tagName || '').toUpperCase();
               if ((tag === 'HA-ICON-BUTTON' || tag === 'BUTTON') && isVisible(el)) {
                 const r = el.getBoundingClientRect();
-                if (r.left < 110 && r.top < 110) btn = el;
+                if (r.left < 120 && r.top < 120) btn = el;
               }
             });
           }
@@ -532,7 +540,7 @@ enum HAWebControllerJS {
           const isTab = (tag === 'PAPER-TAB' || tag === 'SL-TAB' || tag === 'HA-TAB' || role === 'tab');
           if (isTab && isVisible(el) && !seen.has(el)) {
             const r = el.getBoundingClientRect();
-            if (r.top < 150 && r.width >= 24 && r.height >= 20) {
+            if (r.top < 160 && r.width >= 24 && r.height >= 20) {
               seen.add(el);
               tabs.push(el);
             }
@@ -557,13 +565,11 @@ enum HAWebControllerJS {
         return 0;
       }
 
-      // ---------- Deep Scrollable Container Discovery (Fixes Touchpad Scroll!) ----------
       function findBestScrollContainer() {
         const dlg = findActiveDialog();
         const root = dlg ? (dlg.shadowRoot || dlg) : document.documentElement;
         let best = null;
         let bestScore = 0;
-
         walkShadowTree(root, function(el) {
           const sh = el.scrollHeight || 0;
           const ch = el.clientHeight || 0;
@@ -572,50 +578,187 @@ enum HAWebControllerJS {
           if (r.width < 200 || r.height < 180) return;
           const cs = window.getComputedStyle(el);
           if (!cs) return;
-          const oy = cs.overflowY;
-          if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') {
-            // Prefer larger visible main/dialog scroll containers
+          if (cs.overflowY === 'auto' || cs.overflowY === 'scroll' || cs.overflowY === 'overlay') {
             const area = r.width * r.height;
-            if (area > bestScore) {
-              bestScore = area;
-              best = el;
-            }
+            if (area > bestScore) { bestScore = area; best = el; }
           }
         });
-
-        if (best) return best;
-        return document.scrollingElement || document.documentElement;
+        return best || document.scrollingElement || document.documentElement;
       }
 
-      function scrollActiveViewBy(dx, dy) {
-        const sc = findBestScrollContainer();
-        if (sc) {
-          const before = sc.scrollTop;
-          sc.scrollTop = before + dy;
-          if (dx) sc.scrollLeft = (sc.scrollLeft || 0) + dx;
-          // If it didn't move (e.g., nested window scroll), also nudge window
-          if (Math.abs(sc.scrollTop - before) < 0.5) {
-            window.scrollBy(dx, dy);
+      // ---------- Reliable Native Single Click (Fixes Sidebar ha-md-list-item & Cursor Click!) ----------
+      function performNativeClick(target, clientX, clientY) {
+        if (!target) return;
+
+        // For HA Material 3 / Polymer wrapper elements (e.g. ha-md-list-item, ha-icon-button, paper-tab),
+        // locate the inner real <a href> or <button> so native router navigation always fires!
+        let actionEl = target;
+        const tag = (target.tagName || '').toUpperCase();
+        if (
+          tag === 'HA-MD-LIST-ITEM' ||
+          tag === 'HA-LIST-ITEM' ||
+          tag === 'MD-LIST-ITEM' ||
+          tag === 'HA-ICON-BUTTON' ||
+          tag === 'HA-MENU-BUTTON' ||
+          tag === 'HA-BUTTON'
+        ) {
+          if (target.shadowRoot) {
+            const inner = target.shadowRoot.querySelector('a[href], button, [role="button"], ha-icon-button');
+            if (inner) actionEl = inner;
           }
-        } else {
-          window.scrollBy(dx, dy);
         }
-        if (currentFocusEl && currentFocusEl.isConnected) {
-          syncFocusRing(160);
+
+        const r = actionEl.getBoundingClientRect();
+        const x = (typeof clientX === 'number') ? clientX : (r.left + r.width * 0.5);
+        const y = (typeof clientY === 'number') ? clientY : (r.top + r.height * 0.5);
+
+        if (typeof actionEl.focus === 'function') {
+          try { actionEl.focus({ preventScroll: true }); } catch (e) {}
+        }
+
+        const ptrInit = {
+          bubbles: true, cancelable: true, composed: true, view: window,
+          clientX: x, clientY: y, screenX: x, screenY: y, button: 0, buttons: 1
+        };
+        try { actionEl.dispatchEvent(new PointerEvent('pointerdown', Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true }, ptrInit))); } catch (e) {}
+        actionEl.dispatchEvent(new MouseEvent('mousedown', ptrInit));
+        try { actionEl.dispatchEvent(new PointerEvent('pointerup', Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 0 }, ptrInit))); } catch (e) {}
+        actionEl.dispatchEvent(new MouseEvent('mouseup', Object.assign({}, ptrInit, { buttons: 0 })));
+
+        // Fire EXACTLY ONE native click (triggers <a href>, <button>, <ha-switch>, Lit @click without double-firing!)
+        if (typeof actionEl.click === 'function') {
+          actionEl.click();
+        } else {
+          actionEl.dispatchEvent(new MouseEvent('click', Object.assign({}, ptrInit, { buttons: 0 })));
         }
       }
 
-      // ---------- Target Collection ----------
+      // ---------- Hold-to-Adjust Slider Preview & Release Commit ----------
+      function readSliderState(el) {
+        if (isJiaCoverBox(el)) {
+          const host = el.getRootNode && el.getRootNode().host;
+          const entityId = host && host._config && host._config.entity;
+          const hass = host && host._hass;
+          const curObj = (hass && entityId) ? hass.states[entityId] : null;
+          const pos = Number(
+            host && host._dragPos != null
+              ? host._dragPos
+              : (curObj && curObj.attributes && curObj.attributes.current_position != null
+                  ? curObj.attributes.current_position
+                  : (curObj && curObj.state === 'open' ? 100 : 0))
+          );
+          return { min: 0, max: 100, cur: isNaN(pos) ? 0 : pos };
+        }
+        if (isRangeInput(el)) {
+          return {
+            min: Number(el.min || 0),
+            max: Number(el.max || 100),
+            cur: Number(el.value || 0)
+          };
+        }
+        let s = el;
+        if (el.shadowRoot) {
+          const inner = el.shadowRoot.querySelector('[role="slider"], input[type="range"], ha-control-slider, ha-slider');
+          if (inner) s = inner;
+        }
+        const min = Number(s.getAttribute('aria-valuemin') ?? s.min ?? 0);
+        const max = Number(s.getAttribute('aria-valuemax') ?? s.max ?? 100);
+        const raw = s.getAttribute('aria-valuenow') ?? s.value;
+        const cur = (raw !== null && raw !== undefined && !isNaN(Number(raw))) ? Number(raw) : (min + max) * 0.5;
+        return { min: min, max: max, cur: cur };
+      }
+
+      function applySliderVisualPreview(el, val, min, max) {
+        if (isJiaCoverBox(el)) {
+          const host = el.getRootNode && el.getRootNode().host;
+          const pos = Math.round(val);
+          if (host) {
+            host._dragPos = pos; // Locks out HA state_changed overwrite while holding!
+            const closedRatio = Math.max(0.08, Math.min(0.48, ((100 - pos) / 100) * 0.48));
+            const dL = host.shadowRoot && host.shadowRoot.getElementById('dLeft');
+            const dR = host.shadowRoot && host.shadowRoot.getElementById('dRight');
+            const lbl = host.shadowRoot && host.shadowRoot.getElementById('posLbl');
+            if (dL) dL.style.width = 'calc(' + (closedRatio * 100).toFixed(1) + '% - 6px)';
+            if (dR) dR.style.width = 'calc(' + (closedRatio * 100).toFixed(1) + '% - 6px)';
+            if (lbl) lbl.textContent = pos + '%';
+          }
+          const title = (host && host._config && host._config.name) || '窗帘';
+          return title + ' 目标开合：' + pos + '%（松开确认）';
+        }
+        if (isRangeInput(el)) {
+          el.value = String(Math.round(val));
+          // Fire input ONLY (visual preview; JiaLightsCard commits on 'change'!)
+          el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+          return getReadableLabel(el) + '（松开确认）';
+        }
+        const pct = max > min ? Math.round(((val - min) / (max - min)) * 100) : Math.round(val);
+        return getReadableLabel(el) + ' → ' + pct + '%（松开确认）';
+      }
+
+      function commitSliderFinalValue(el, val, min, max) {
+        if (isJiaCoverBox(el)) {
+          const host = el.getRootNode && el.getRootNode().host;
+          const entityId = host && host._config && host._config.entity;
+          const hass = host && host._hass;
+          const finalPos = Math.max(0, Math.min(100, Math.round(val)));
+          if (host) host._dragPos = finalPos;
+          if (hass && entityId) {
+            hass.callService('cover', 'set_cover_position', {
+              entity_id: entityId,
+              position: finalPos
+            });
+          }
+          // Hold preview for 1.8s so physical curtain starts moving without bouncing back
+          setTimeout(function() {
+            if (host) {
+              host._dragPos = null;
+              if (typeof host._render === 'function') host._render();
+            }
+          }, 1800);
+          const title = (host && host._config && host._config.name) || '窗帘';
+          return title + ' 已设定为 ' + finalPos + '%';
+        }
+
+        if (isRangeInput(el)) {
+          const finalVal = Math.max(min, Math.min(max, Math.round(val)));
+          el.value = String(finalVal);
+          el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+          return getReadableLabel(el) + '（已生效）';
+        }
+
+        // Standard HA / Tile / Mushroom slider
+        let sliderNode = el;
+        if (el.shadowRoot) {
+          const inner = el.shadowRoot.querySelector('[role="slider"], input[type="range"], ha-control-slider, ha-slider');
+          if (inner) sliderNode = inner;
+        }
+        const ratio = max > min ? Math.max(0, Math.min(1, (val - min) / (max - min))) : 0.5;
+        const r = sliderNode.getBoundingClientRect();
+        if (r.width > 10 && r.height > 4) {
+          const isVert = r.height > r.width * 1.4;
+          const tapX = isVert ? (r.left + r.width * 0.5) : (r.left + r.width * ratio);
+          const tapY = isVert ? (r.bottom - r.height * ratio) : (r.top + r.height * 0.5);
+          performNativeClick(sliderNode, tapX, tapY);
+        }
+        if (typeof sliderNode.value !== 'undefined') {
+          try {
+            sliderNode.value = val;
+            sliderNode.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+            sliderNode.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+            sliderNode.dispatchEvent(new CustomEvent('value-changed', { detail: { value: val }, bubbles: true, composed: true }));
+          } catch (e) {}
+        }
+        return getReadableLabel(el) + ' 已设定为 ' + Math.round(ratio * 100) + '%';
+      }
+
+      // ---------- Target Collection & 2D Spatial Navigation ----------
       function collectTargets(includeAllScreenElements) {
         const dialog = findActiveDialog();
         let scopeRoot;
-        if (dialog) {
-          scopeRoot = dialog.shadowRoot || dialog;
-        } else if (includeAllScreenElements) {
-          scopeRoot = document.documentElement;
-        } else {
-          scopeRoot = findActiveViewContainer();
-        }
+        if (dialog) scopeRoot = dialog.shadowRoot || dialog;
+        else if (includeAllScreenElements) scopeRoot = document.documentElement;
+        else scopeRoot = findActiveViewContainer();
 
         const raw = [];
         walkShadowTree(scopeRoot, function(el) {
@@ -646,8 +789,12 @@ enum HAWebControllerJS {
               Math.abs(r.height - or.height) <= 14
             );
             if (sameBox) {
-              // Always keep sliders or camera cards over plain wrappers
-              if (isDraggableSlider(el) || (!isDraggableSlider(other) && (!isCameraElement(other) || isCameraElement(el)))) {
+              // Prefer ha-md-list-item / sliders / cameras over inner decorative spans
+              const tag = (el.tagName || '').toUpperCase();
+              const oTag = (other.tagName || '').toUpperCase();
+              if (oTag === 'HA-MD-LIST-ITEM' || oTag === 'HA-LIST-ITEM') {
+                // Keep the HA list item wrapper (performNativeClick pierces to inner <a>)
+              } else if (isDraggableSlider(el) || (!isDraggableSlider(other) && (!isCameraElement(other) || isCameraElement(el)))) {
                 deduped[j] = el;
               }
               replaced = true;
@@ -657,7 +804,6 @@ enum HAWebControllerJS {
           if (!replaced) deduped.push(el);
         }
 
-        // Drop outer HA-CARD wrapper if it encloses inner controls (unless it's a camera card!)
         const filtered = deduped.filter(function(el) {
           const tag = (el.tagName || '').toUpperCase();
           if (tag !== 'HA-CARD' || isCameraElement(el)) return true;
@@ -687,16 +833,15 @@ enum HAWebControllerJS {
         return filtered;
       }
 
-      // ---------- 2D Spatial Navigation (Sidebar Expanded) ----------
       function moveSpatial(dir) {
         const targets = collectTargets(true);
         if (!targets.length) {
-          return JSON.stringify({ ok: false, label: '无可聚焦元素' });
+          return JSON.stringify({ ok: false, isSlider: false, label: '无可聚焦元素' });
         }
         if (!currentFocusEl || !currentFocusEl.isConnected || targets.indexOf(currentFocusEl) === -1) {
           currentFocusEl = targets[0];
           syncFocusRing(360);
-          return JSON.stringify({ ok: true, mode: 'spatial', label: getReadableLabel(currentFocusEl) });
+          return JSON.stringify({ ok: true, mode: 'spatial', isSlider: isDraggableSlider(currentFocusEl), label: getReadableLabel(currentFocusEl) });
         }
 
         const curRect = currentFocusEl.getBoundingClientRect();
@@ -717,7 +862,7 @@ enum HAWebControllerJS {
           else if (dir === 'up') { if (dy >= -6) continue; primary = -dy; ortho = Math.abs(dx); }
           else if (dir === 'down') { if (dy <= 6) continue; primary = dy; ortho = Math.abs(dx); }
 
-          const score = primary + ortho * 2.3;
+          const score = primary + ortho * 2.2;
           if (score < bestScore) { bestScore = score; best = cand; }
         }
 
@@ -725,93 +870,9 @@ enum HAWebControllerJS {
           currentFocusEl = best;
           try { currentFocusEl.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' }); } catch (e) {}
           syncFocusRing(360);
-          return JSON.stringify({ ok: true, mode: 'spatial', label: getReadableLabel(currentFocusEl) });
+          return JSON.stringify({ ok: true, mode: 'spatial', isSlider: isDraggableSlider(currentFocusEl), label: getReadableLabel(currentFocusEl) });
         }
-        return JSON.stringify({ ok: false, mode: 'spatial', label: getReadableLabel(currentFocusEl) });
-      }
-
-      // ---------- Specialized Dragging for JiaLightsCard, JiaCoverCard & HA Sliders ----------
-      function dragSliderElement(el, delta) {
-        // 1. JiaCoverCard #winBox (Custom animated curtain drag!)
-        if (isJiaCoverBox(el)) {
-          const host = el.getRootNode && el.getRootNode().host;
-          const entityId = host && host._config && host._config.entity;
-          const hass = host && host._hass;
-          const curObj = (hass && entityId) ? hass.states[entityId] : null;
-          const curPos = Number(
-            host && host._dragPos != null
-              ? host._dragPos
-              : (curObj && curObj.attributes && curObj.attributes.current_position != null
-                  ? curObj.attributes.current_position
-                  : (curObj && curObj.state === 'open' ? 100 : 0))
-          );
-          const nextPos = Math.max(0, Math.min(100, Math.round(curPos + delta * 10)));
-
-          // Simulate exact pointer drag on #winBox so the curtain drape animates immediately
-          const rect = el.getBoundingClientRect();
-          const mid = rect.left + rect.width * 0.5;
-          const clientX = mid + (nextPos / 100.0) * (rect.width * 0.5);
-          const clientY = rect.top + rect.height * 0.5;
-          try {
-            el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, composed: true, pointerId: 1, clientX: clientX, clientY: clientY }));
-            el.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, composed: true, pointerId: 1, clientX: clientX, clientY: clientY }));
-          } catch (e) {
-            if (hass && entityId) {
-              hass.callService('cover', 'set_cover_position', { entity_id: entityId, position: nextPos });
-            }
-          }
-          const title = (host && host._config && host._config.name) || '窗帘';
-          return title + ' 开合度 ' + nextPos + '%';
-        }
-
-        // 2. Native <input type="range"> (including JiaLightsCard .lt-slider!)
-        if (isRangeInput(el)) {
-          const min = Number(el.min || 0);
-          const max = Number(el.max || 100);
-          const cur = Number(el.value || 0);
-          const step = Number(el.step) > 1 ? Number(el.step) : Math.max(1, Math.round((max - min) / 10));
-          const next = Math.max(min, Math.min(max, cur + delta * step));
-          el.value = String(next);
-          el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-          el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-          return getReadableLabel(el);
-        }
-
-        // 3. Standard HA / Mushroom / Bubble sliders
-        let sliderNode = el;
-        if (el.shadowRoot) {
-          const inner = el.shadowRoot.querySelector('[role="slider"], input[type="range"], ha-control-slider, ha-slider');
-          if (inner) sliderNode = inner;
-        }
-        const key = delta > 0 ? 'ArrowRight' : 'ArrowLeft';
-        const keyCode = delta > 0 ? 39 : 37;
-        sliderNode.dispatchEvent(new KeyboardEvent('keydown', { key: key, code: key, keyCode: keyCode, bubbles: true, composed: true }));
-        sliderNode.dispatchEvent(new KeyboardEvent('keyup', { key: key, code: key, keyCode: keyCode, bubbles: true, composed: true }));
-
-        const min = Number(sliderNode.getAttribute('aria-valuemin') ?? sliderNode.min ?? 0);
-        const max = Number(sliderNode.getAttribute('aria-valuemax') ?? sliderNode.max ?? 100);
-        const rawCur = sliderNode.getAttribute('aria-valuenow') ?? sliderNode.value;
-        const cur = (rawCur !== null && rawCur !== undefined && !isNaN(Number(rawCur))) ? Number(rawCur) : (min + max) * 0.5;
-        const step = Number(sliderNode.step) || Math.max(1, (max - min) * 0.1);
-        const nextVal = Math.min(max, Math.max(min, cur + delta * step));
-        const ratio = max > min ? (nextVal - min) / (max - min) : 0.5;
-
-        const r = sliderNode.getBoundingClientRect();
-        if (r.width > 10 && r.height > 4) {
-          const isVert = r.height > r.width * 1.4;
-          const tapX = isVert ? (r.left + r.width * 0.5) : (r.left + r.width * ratio);
-          const tapY = isVert ? (r.bottom - r.height * ratio) : (r.top + r.height * 0.5);
-          dispatchTap(sliderNode, tapX, tapY);
-        }
-        if (typeof sliderNode.value !== 'undefined') {
-          try {
-            sliderNode.value = nextVal;
-            sliderNode.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-            sliderNode.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-            sliderNode.dispatchEvent(new CustomEvent('value-changed', { detail: { value: nextVal }, bubbles: true, composed: true }));
-          } catch (e) {}
-        }
-        return getReadableLabel(el) + ' · ' + Math.round(ratio * 100) + '%';
+        return JSON.stringify({ ok: false, mode: 'spatial', isSlider: isDraggableSlider(currentFocusEl), label: getReadableLabel(currentFocusEl) });
       }
 
       // ---------- Full-Screen Camera Viewer & Mute Toggle ----------
@@ -826,8 +887,7 @@ enum HAWebControllerJS {
       }
 
       function openCameraFullScreen(cameraEl) {
-        // Trigger native HA tap (for picture-entity) OR directly mount stream element full-screen
-        dispatchTap(cameraEl);
+        performNativeClick(cameraEl);
         setTimeout(function() {
           const dlg = findActiveDialog();
           let streamHost = null;
@@ -869,7 +929,7 @@ enum HAWebControllerJS {
             vid.style.cssText = 'width:100vw !important;height:100vh !important;object-fit:contain !important;background:#000 !important;';
             try { vid.play(); } catch (e) {}
           }
-        }, 380);
+        }, 420);
       }
 
       function closeCameraFullScreen() {
@@ -912,32 +972,9 @@ enum HAWebControllerJS {
         return JSON.stringify({ ok: true, muted: vid.muted, message: vid.muted ? '监控画面已静音' : '监控声音已开启' });
       }
 
-      // ---------- Event Dispatch ----------
-      function dispatchTap(target, clientX, clientY) {
-        if (!target) return;
-        const r = target.getBoundingClientRect();
-        const x = (typeof clientX === 'number') ? clientX : (r.left + r.width * 0.5);
-        const y = (typeof clientY === 'number') ? clientY : (r.top + r.height * 0.5);
-
-        if (typeof target.focus === 'function') {
-          try { target.focus({ preventScroll: true }); } catch (e) {}
-        }
-        const baseInit = {
-          bubbles: true, cancelable: true, composed: true, view: window,
-          clientX: x, clientY: y, screenX: x, screenY: y, button: 0, buttons: 1
-        };
-        try { target.dispatchEvent(new PointerEvent('pointerdown', Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true }, baseInit))); } catch (e) {}
-        target.dispatchEvent(new MouseEvent('mousedown', baseInit));
-        try { target.dispatchEvent(new PointerEvent('pointerup', Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 0 }, baseInit))); } catch (e) {}
-        target.dispatchEvent(new MouseEvent('mouseup', Object.assign({}, baseInit, { buttons: 0 })));
-        target.dispatchEvent(new MouseEvent('click', Object.assign({}, baseInit, { buttons: 0 })));
-      }
-
       function dispatchHoldOrMoreInfo(target) {
         if (!target) return false;
-        // 1. First try direct HA hass-more-info (instant for jia-lights-card, jia-cover-card, jia-device-card!)
         if (fireMoreInfoFor(target)) return true;
-        // 2. Otherwise dispatch standard 620ms pointer hold for HA action-handler cards
         const r = target.getBoundingClientRect();
         const x = r.left + r.width * 0.5;
         const y = r.top + r.height * 0.5;
@@ -951,51 +988,82 @@ enum HAWebControllerJS {
         return true;
       }
 
-      // ---------- Public Controller API on window.__HATV__ ----------
+      // ---------- Public Controller API on window.__HATV__ (v5) ----------
       window.__HATV__ = {
-        version: 4,
+        version: 5,
+
+        // Hold-to-adjust slider preview step (delta: -1 left, +1 right; stepPct: e.g. 5)
+        sliderPreviewStep: function(delta, stepPct) {
+          if (!currentFocusEl || !currentFocusEl.isConnected || !isDraggableSlider(currentFocusEl)) {
+            return JSON.stringify({ ok: false });
+          }
+          if (sliderPreviewEl !== currentFocusEl || sliderPreviewVal === null) {
+            const st = readSliderState(currentFocusEl);
+            sliderPreviewEl = currentFocusEl;
+            sliderPreviewMin = st.min;
+            sliderPreviewMax = st.max;
+            sliderPreviewVal = st.cur;
+          }
+          const span = Math.max(1, sliderPreviewMax - sliderPreviewMin);
+          const step = Math.max(1, span * ((stepPct || 5) / 100.0));
+          sliderPreviewVal = Math.max(sliderPreviewMin, Math.min(sliderPreviewMax, sliderPreviewVal + delta * step));
+          const label = applySliderVisualPreview(sliderPreviewEl, sliderPreviewVal, sliderPreviewMin, sliderPreviewMax);
+          syncFocusRing(200);
+          return JSON.stringify({ ok: true, label: label });
+        },
+
+        // Commit final previewed value ONCE on Left/Right button release!
+        sliderCommit: function() {
+          if (!sliderPreviewEl || sliderPreviewVal === null) {
+            return JSON.stringify({ ok: false });
+          }
+          const el = sliderPreviewEl;
+          const val = sliderPreviewVal;
+          const min = sliderPreviewMin;
+          const max = sliderPreviewMax;
+          sliderPreviewEl = null;
+          sliderPreviewVal = null;
+          const label = commitSliderFinalValue(el, val, min, max);
+          syncFocusRing(300);
+          return JSON.stringify({ ok: true, label: label });
+        },
 
         dpad: function(dir) {
-          // 1. Slider focus takeover: Left/Right ALWAYS drags the focused slider / curtain box!
-          if ((dir === 'left' || dir === 'right') && currentFocusEl && currentFocusEl.isConnected && isDraggableSlider(currentFocusEl)) {
-            const label = dragSliderElement(currentFocusEl, dir === 'right' ? 1 : -1);
-            syncFocusRing(280);
-            return JSON.stringify({ ok: true, action: 'slider', label: label });
-          }
-
-          // 2. Sidebar Expanded -> full 2D spatial navigation across ALL screen elements
+          // If sidebar is expanded -> full 2D spatial navigation across ALL screen elements
           if (isSidebarExpanded() && !findActiveDialog()) {
             return moveSpatial(dir);
           }
 
-          // 3. Collapsed Sidebar Mode: Up/Down walks every panel button, slider & camera
           if (dir === 'up' || dir === 'down') {
             const delta = dir === 'down' ? 1 : -1;
             const targets = collectTargets(false);
             if (!targets.length) {
               hideFocusRing();
               currentFocusEl = null;
-              return JSON.stringify({ ok: false, label: '当前页面无可交互控件' });
+              return JSON.stringify({ ok: false, isSlider: false, label: '当前页面无可交互控件' });
             }
             let idx = currentFocusEl ? targets.indexOf(currentFocusEl) : -1;
             if (idx === -1) idx = delta > 0 ? 0 : targets.length - 1;
             else idx = (idx + delta + targets.length) % targets.length;
 
             currentFocusEl = targets[idx];
+            sliderPreviewEl = null;
+            sliderPreviewVal = null;
             try { currentFocusEl.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' }); } catch (e) {}
             syncFocusRing(460);
 
             const slider = isDraggableSlider(currentFocusEl);
             const cam = isCameraElement(currentFocusEl);
-            let suffix = slider ? ' · 左右键调节' : (cam ? ' · 确认键全屏' : '');
+            const suffix = slider ? ' · 按住左右键连续调节' : (cam ? ' · 确认键全屏' : '');
             return JSON.stringify({
               ok: true,
               action: 'focus',
+              isSlider: slider,
               label: getReadableLabel(currentFocusEl) + ' (' + (idx + 1) + '/' + targets.length + ')' + suffix
             });
           }
 
-          // Left/Right -> Switch top Lovelace tabs; leftmost + Left -> focus "Expand Sidebar" button
+          // Left / Right in collapsed sidebar mode -> switch tabs, leftmost + Left -> Expand Sidebar button
           const menuBtn = findMenuButton();
           const tabs = findLovelaceTabs();
           const focusedOnMenuBtn = (currentFocusEl && menuBtn && currentFocusEl === menuBtn);
@@ -1005,18 +1073,17 @@ enum HAWebControllerJS {
               if (menuBtn) {
                 currentFocusEl = menuBtn;
                 syncFocusRing(360);
-                return JSON.stringify({ ok: true, action: 'sidebar_btn', label: '展开侧边栏（按确认键展开）' });
+                return JSON.stringify({ ok: true, action: 'sidebar_btn', isSlider: false, label: '展开侧边栏（按确认键展开）' });
               }
-              return JSON.stringify({ ok: false, label: '已在最左侧标签页' });
+              return JSON.stringify({ ok: false, isSlider: false, label: '已在最左侧标签页' });
             }
             const prevIdx = getActiveTabIndex(tabs) - 1;
             const prevTab = tabs[prevIdx];
-            dispatchTap(prevTab);
-            if (typeof prevTab.click === 'function') { try { prevTab.click(); } catch (e) {} }
+            performNativeClick(prevTab);
             currentFocusEl = null;
             hideFocusRing();
             setTimeout(function() { window.__HATV__.dpad('down'); }, 320);
-            return JSON.stringify({ ok: true, action: 'tab', label: '标签页：' + (getReadableLabel(prevTab) || ('第 ' + (prevIdx + 1) + ' 页')) });
+            return JSON.stringify({ ok: true, action: 'tab', isSlider: false, label: '标签页：' + (getReadableLabel(prevTab) || ('第 ' + (prevIdx + 1) + ' 页')) });
           }
 
           if (dir === 'right') {
@@ -1024,20 +1091,19 @@ enum HAWebControllerJS {
               currentFocusEl = null;
               return window.__HATV__.dpad('down');
             }
-            if (tabs.length <= 1) return JSON.stringify({ ok: false, label: '当前仅 1 个标签页' });
+            if (tabs.length <= 1) return JSON.stringify({ ok: false, isSlider: false, label: '当前仅 1 个标签页' });
             const curIdx = getActiveTabIndex(tabs);
             const nextIdx = Math.min(tabs.length - 1, curIdx + 1);
-            if (nextIdx === curIdx) return JSON.stringify({ ok: false, label: '已在最右侧标签页' });
+            if (nextIdx === curIdx) return JSON.stringify({ ok: false, isSlider: false, label: '已在最右侧标签页' });
             const nextTab = tabs[nextIdx];
-            dispatchTap(nextTab);
-            if (typeof nextTab.click === 'function') { try { nextTab.click(); } catch (e) {} }
+            performNativeClick(nextTab);
             currentFocusEl = null;
             hideFocusRing();
             setTimeout(function() { window.__HATV__.dpad('down'); }, 320);
-            return JSON.stringify({ ok: true, action: 'tab', label: '标签页：' + (getReadableLabel(nextTab) || ('第 ' + (nextIdx + 1) + ' 页')) });
+            return JSON.stringify({ ok: true, action: 'tab', isSlider: false, label: '标签页：' + (getReadableLabel(nextTab) || ('第 ' + (nextIdx + 1) + ' 页')) });
           }
 
-          return JSON.stringify({ ok: false });
+          return JSON.stringify({ ok: false, isSlider: false });
         },
 
         clickFocused: function() {
@@ -1049,16 +1115,12 @@ enum HAWebControllerJS {
           const target = currentFocusEl;
           const menuBtn = findMenuButton();
 
-          // Special reliable sidebar toggle when clicking the Expand/Collapse Sidebar button!
           if ((menuBtn && target === menuBtn) || (target.tagName || '').toUpperCase() === 'HA-MENU-BUTTON') {
             const willOpen = toggleSidebarReliably();
             setTimeout(function() {
               currentFocusEl = null;
-              if (willOpen) {
-                window.__HATV__.dpad('down');
-              } else {
-                hideFocusRing();
-              }
+              if (willOpen) window.__HATV__.dpad('down');
+              else hideFocusRing();
             }, 260);
             return JSON.stringify({ ok: true, isTextInput: false, label: willOpen ? '已展开侧边栏' : '已收起侧边栏' });
           }
@@ -1069,7 +1131,7 @@ enum HAWebControllerJS {
           }
 
           const wasOpen = isSidebarExpanded();
-          dispatchTap(target);
+          performNativeClick(target);
           setTimeout(function() {
             const nowOpen = isSidebarExpanded();
             if (wasOpen && !nowOpen) {
@@ -1104,7 +1166,7 @@ enum HAWebControllerJS {
           return JSON.stringify({ ok: true, label: getReadableLabel(currentFocusEl) });
         },
 
-        // ---------- Zero-Lag Pure Desktop Mouse Mode ----------
+        // ---------- Zero-Lag Normalized Desktop Mouse Cursor ----------
         enterCursorMode: function() {
           hideFocusRing();
         },
@@ -1115,26 +1177,34 @@ enum HAWebControllerJS {
           }
         },
 
-        // Lightweight desktop pointer move (NO snapping focus box, pure mouse hover + edge scroll!)
-        cm: function(x, y) {
+        // Normalized (nx, ny in 0..1) -> exact CSS viewport coordinates!
+        cmN: function(nx, ny) {
+          const x = nx * window.innerWidth;
+          const y = ny * window.innerHeight;
           const el = deepElementFromPoint(x, y);
           if (el) {
             const mv = { bubbles: true, composed: true, view: window, clientX: x, clientY: y, buttons: 0 };
             try { el.dispatchEvent(new PointerEvent('pointermove', Object.assign({ pointerId: 1, pointerType: 'mouse' }, mv))); } catch (e) {}
             el.dispatchEvent(new MouseEvent('mousemove', mv));
           }
-          const edge = 64;
-          if (y < edge) scrollActiveViewBy(0, -20);
-          else if (y > window.innerHeight - edge) scrollActiveViewBy(0, 20);
+          const edge = 60;
+          if (y < edge) {
+            const sc = findBestScrollContainer();
+            if (sc) sc.scrollTop -= 22;
+          } else if (y > window.innerHeight - edge) {
+            const sc = findBestScrollContainer();
+            if (sc) sc.scrollTop += 22;
+          }
         },
 
-        // Exact desktop mouse click anywhere on screen!
-        cursorClick: function(x, y) {
+        cursorClickN: function(nx, ny) {
           if (fullScreenCamOverlay) return toggleCameraMute();
+          const x = nx * window.innerWidth;
+          const y = ny * window.innerHeight;
           const leaf = deepElementFromPoint(x, y);
           if (!leaf) return JSON.stringify({ ok: false, isTextInput: false });
 
-          // Check if user clicked the sidebar menu button
+          // 1. Check for sidebar menu button
           let walk = leaf;
           for (let i = 0; i < 6 && walk; i++) {
             if ((walk.tagName || '').toUpperCase() === 'HA-MENU-BUTTON') {
@@ -1144,7 +1214,7 @@ enum HAWebControllerJS {
             walk = walk.parentElement || (walk.getRootNode && walk.getRootNode().host);
           }
 
-          // Exact click on a range slider (.lt-slider etc.) sets value directly at clicked X!
+          // 2. Exact click on <input type="range"> (.lt-slider etc.)
           if (isRangeInput(leaf)) {
             const r = leaf.getBoundingClientRect();
             const ratio = r.width > 0 ? Math.max(0, Math.min(1, (x - r.left) / r.width)) : 0.5;
@@ -1157,7 +1227,7 @@ enum HAWebControllerJS {
             return JSON.stringify({ ok: true, isTextInput: false, label: getReadableLabel(leaf) });
           }
 
-          // Exact click on JiaCoverCard #winBox sets curtain position at clicked X!
+          // 3. Exact click on JiaCoverCard #winBox
           let box = leaf;
           for (let i = 0; i < 4 && box; i++) {
             if (isJiaCoverBox(box)) {
@@ -1170,7 +1240,7 @@ enum HAWebControllerJS {
             box = box.parentElement;
           }
 
-          // Camera click -> full-screen camera
+          // 4. Camera card click -> full-screen camera
           let camCheck = leaf;
           for (let i = 0; i < 6 && camCheck; i++) {
             if (isCameraElement(camCheck)) {
@@ -1180,33 +1250,33 @@ enum HAWebControllerJS {
             camCheck = camCheck.parentElement || (camCheck.getRootNode && camCheck.getRootNode().host);
           }
 
-          // True desktop click right at the exact element under the mouse tip!
-          dispatchTap(leaf, x, y);
-          if (isTextInput(leaf)) {
-            lastInputEl = leaf;
+          // 5. Climb from SVG/icon leaf to nearest real clickable button/anchor/tile and perform ONE native click!
+          const target = isTextInput(leaf) ? leaf : findNearestClickable(leaf);
+          performNativeClick(target, x, y);
+
+          if (isTextInput(target)) {
+            lastInputEl = target;
             return JSON.stringify({
               ok: true, isTextInput: true,
-              value: leaf.value || '',
-              placeholder: leaf.getAttribute('placeholder') || leaf.getAttribute('aria-label') || ''
+              value: target.value || '',
+              placeholder: target.getAttribute('placeholder') || target.getAttribute('aria-label') || ''
             });
           }
-          return JSON.stringify({ ok: true, isTextInput: false, label: getReadableLabel(leaf) });
+          return JSON.stringify({ ok: true, isTextInput: false, label: getReadableLabel(target) });
         },
 
-        // Long-press Play/Pause in Cursor Mode -> open fine-control more-info dialog at cursor!
-        cursorHold: function(x, y) {
+        cursorHoldN: function(nx, ny) {
+          const x = nx * window.innerWidth;
+          const y = ny * window.innerHeight;
           const leaf = deepElementFromPoint(x, y);
           if (!leaf) return JSON.stringify({ ok: false });
-          dispatchHoldOrMoreInfo(leaf);
-          return JSON.stringify({ ok: true, label: getReadableLabel(leaf) });
+          const target = findNearestClickable(leaf);
+          dispatchHoldOrMoreInfo(target);
+          return JSON.stringify({ ok: true, label: getReadableLabel(target) });
         },
 
         toggleCameraMute: function() {
           return toggleCameraMute();
-        },
-
-        scrollBy: function(dx, dy) {
-          scrollActiveViewBy(dx, dy);
         },
 
         closeTopDialogOrBack: function() {
@@ -1229,7 +1299,7 @@ enum HAWebControllerJS {
                 if (isVisible(el)) closeBtn = el;
               }
             });
-            if (closeBtn) dispatchTap(closeBtn);
+            if (closeBtn) performNativeClick(closeBtn);
             else {
               dlg.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true, composed: true }));
               window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true, composed: true }));

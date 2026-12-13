@@ -137,7 +137,7 @@ struct HAWebDashboardScreen: View {
         .animation(.spring(response: 0.26, dampingFraction: 0.84), value: manager.showQuickBar)
         .onAppear {
             manager.ensureWebView(config: store.config)
-            manager.showHUD("方向键模式：左右切标签/调条 · 上下切按钮 · 触控板滚屏 · 长按播放键开光标", duration: 3.8)
+            manager.showHUD("方向键模式：左右切标签/长按调条 · 上下切按钮 · 长按播放键开光标", duration: 3.6)
         }
         .onChange(of: store.config.baseURLString) { _, _ in
             manager.rebuildAndReload(config: store.config)
@@ -165,7 +165,7 @@ struct HAWebDashboardScreen: View {
                         Text("Home Assistant 快捷栏")
                             .font(.system(size: 32, weight: .bold, design: .rounded))
                             .foregroundColor(.white)
-                        Text("按键模式：方向键控焦点/滑块、触控板上下滚屏 · 长按播放键进鼠标光标模式（退出键返回）")
+                        Text("按键模式：方向键控焦点/长按左右调条（触控板禁用） · 长按播放键进鼠标光标模式（退出键返回）")
                             .font(.system(size: 19, weight: .medium))
                             .foregroundColor(TVTheme.textSecondary)
                     }
