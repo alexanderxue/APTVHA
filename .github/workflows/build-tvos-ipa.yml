@@ -1,0 +1,82 @@
+name: Build tvOS IPA
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build unsigned tvOS IPA
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Generate tvOS assets
+        run: |
+          python3 scripts/generate_assets.py
+          echo "--- Generated asset tree ---"
+          find Resources/Assets.xcassets -type f | sort
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Show Xcode version and tvOS SDKs
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks
+
+      - name: Build (no code signing)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project HomeAssistantTV.xcodeproj \
+            -scheme HomeAssistantTV \
+            -sdk appletvos \
+            -configuration Release \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release-appletvos/HomeAssistantTV.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "ERROR: app bundle not found at $APP_PATH"
+            ls -R build/DerivedData/Build/Products || true
+            exit 1
+          fi
+          rm -rf Payload "${RUNNER_TEMP}/ipa" || true
+          mkdir -p Payload "${RUNNER_TEMP}/ipa"
+          cp -R "$APP_PATH" Payload/
+          zip -qry "${RUNNER_TEMP}/ipa/HomeAssistantTV-unsigned.ipa" Payload
+          cp "${RUNNER_TEMP}/ipa/HomeAssistantTV-unsigned.ipa" ./HomeAssistantTV-unsigned.ipa
+          ls -la ./HomeAssistantTV-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HomeAssistantTV-unsigned-ipa
+          path: HomeAssistantTV-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Publish Release (tag push only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: HomeAssistantTV-unsigned.ipa
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
