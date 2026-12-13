@@ -333,7 +333,7 @@ final class HAWebDashboardManager: ObservableObject {
         guard let webView else { return }
         let wrapped = """
         (function() {
-          if (!window.__HATV__ || window.__HATV__.version !== 8) {
+          if (!window.__HATV__ || window.__HATV__.version !== 9) {
             \(HAWebControllerJS.runtimeScript)
           }
           return \(call);

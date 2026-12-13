@@ -75,7 +75,7 @@ enum HAWebControllerJS {
 
     static let runtimeScript: String = #"""
     (function() {
-      if (window.__HATV__ && window.__HATV__.version === 8) return;
+      if (window.__HATV__ && window.__HATV__.version === 9) return;
 
       const INTERACTIVE_TAGS = new Set([
         'BUTTON', 'A', 'INPUT', 'SELECT', 'TEXTAREA',
@@ -83,7 +83,7 @@ enum HAWebControllerJS {
         'HA-CONTROL-BUTTON', 'HA-CONTROL-SLIDER', 'HA-SLIDER', 'MD-SLIDER',
         'HA-CONTROL-CIRCULAR-SLIDER', 'HA-TILE-ICON', 'HA-TILE-INFO',
         'HA-CHIP', 'HA-ASSIST-CHIP', 'HA-MENU-BUTTON',
-        'HA-MD-LIST-ITEM', 'HA-LIST-ITEM', 'MD-LIST-ITEM',
+        'HA-MD-LIST-ITEM', 'HA-LIST-ITEM', 'HA-LIST-ITEM-BUTTON', 'MD-LIST-ITEM',
         'PAPER-ICON-BUTTON', 'PAPER-ITEM', 'PAPER-TAB',
         'SL-TAB', 'HA-TAB', 'HA-TAB-GROUP-TAB', 'HUI-GENERIC-ENTITY-ROW', 'MWC-BUTTON',
         'MWC-ICON-BUTTON', 'MD-FILLED-BUTTON', 'MD-TEXT-BUTTON', 'SL-BUTTON',
@@ -495,17 +495,12 @@ enum HAWebControllerJS {
 
       function isSidebarToggleEl(el) {
         if (!el) return false;
-        const menuBtn = findMenuButton();
-        if (menuBtn && (el === menuBtn || (menuBtn.shadowRoot && menuBtn.shadowRoot.contains(el)))) {
-          return true;
-        }
         const tag = (el.tagName || '').toUpperCase();
         if (tag === 'HA-MENU-BUTTON') return true;
+        const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        if (!r || r.top > 60 || r.left > 60) return false;
         const label = ((el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title'))) || '').toLowerCase();
-        if (label.indexOf('侧边栏') !== -1 || label.indexOf('sidebar') !== -1 || label.indexOf('toggle menu') !== -1) {
-          return true;
-        }
-        return false;
+        return label.indexOf('侧边栏') !== -1 || label.indexOf('sidebar') !== -1 || label.indexOf('toggle menu') !== -1;
       }
 
       function toggleSidebarReliably() {
@@ -1112,7 +1107,7 @@ enum HAWebControllerJS {
         const NATIVE_CLICK_TAGS = new Set([
           'A', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA',
           'HA-ICON-BUTTON', 'HA-BUTTON', 'HA-SWITCH', 'HA-CONTROL-SWITCH',
-          'HA-MD-LIST-ITEM', 'HA-LIST-ITEM', 'MD-LIST-ITEM',
+          'HA-MD-LIST-ITEM', 'HA-LIST-ITEM', 'HA-LIST-ITEM-BUTTON', 'MD-LIST-ITEM',
           'HA-TAB-GROUP-TAB', 'PAPER-TAB', 'SL-TAB', 'HA-TAB',
           'HA-CONTROL-BUTTON', 'HA-CHIP'
         ]);
@@ -1160,9 +1155,96 @@ enum HAWebControllerJS {
         box.style.display = 'none';
       }
 
-      // ---------- Public Controller API on window.__HATV__ (v8) ----------
+      // ---------- Non-WebRTC Camera Fallback (Fixes blank MJPEG / frigate-card on tvOS WKWebView) ----------
+      function getHassObject() {
+        const ha = document.querySelector('home-assistant');
+        return ha && ha.hass ? ha.hass : null;
+      }
+
+      function extractCameraEntityFromCard(card) {
+        if (!card) return null;
+        const cfg = card._config || card.config;
+        if (cfg) {
+          if (typeof cfg.entity === 'string' && cfg.entity.indexOf('camera.') === 0) return cfg.entity;
+          if (typeof cfg.camera_image === 'string' && cfg.camera_image.indexOf('camera.') === 0) return cfg.camera_image;
+          if (Array.isArray(cfg.cameras) && cfg.cameras.length > 0 && cfg.cameras[0] && cfg.cameras[0].camera_entity) {
+            return cfg.cameras[0].camera_entity;
+          }
+        }
+        return null;
+      }
+
+      function repairBlankCameras() {
+        const hass = getHassObject();
+        if (!hass || !hass.states) return;
+        const ts = Date.now();
+
+        walkShadowTree(document.documentElement, function(el) {
+          const tag = (el.tagName || '').toUpperCase();
+
+          // 1. Replace stuck/blank MJPEG <img src="/api/camera_proxy_stream/..."> with live JPEG snapshot
+          if (tag === 'IMG' && el.src && el.src.indexOf('/api/camera_proxy_stream/') !== -1) {
+            if (!el.complete || el.naturalWidth === 0 || el.dataset.hatvMjpegFallback === '1') {
+              const base = el.src.replace('/api/camera_proxy_stream/', '/api/camera_proxy/').replace(/&_hatv=\d+/, '');
+              el.dataset.hatvMjpegFallback = '1';
+              el.src = base + (base.indexOf('?') === -1 ? '?' : '&') + '_hatv=' + ts;
+            }
+            return;
+          }
+
+          // 2. For frigate-card / picture-entity-card / picture-glance-card with no active video or loaded img:
+          //    inject a clean auto-refreshing JPEG snapshot (never touches working WebRTC <video>!)
+          if (tag === 'FRIGATE-CARD' || tag === 'ADVANCED-CAMERA-CARD' || tag === 'HUI-PICTURE-ENTITY-CARD' || tag === 'HUI-PICTURE-GLANCE-CARD') {
+            const entityId = extractCameraEntityFromCard(el);
+            if (!entityId) return;
+            const st = hass.states[entityId];
+            const pic = st && st.attributes && st.attributes.entity_picture;
+            if (!pic) return;
+
+            let hasLiveVideo = false;
+            let hasLoadedNativeImg = false;
+            walkShadowTree(el.shadowRoot || el, function(child) {
+              const ct = (child.tagName || '').toUpperCase();
+              if (ct === 'VIDEO' && child.videoWidth > 0 && child.readyState >= 2) hasLiveVideo = true;
+              if (ct === 'IMG' && !child.dataset.hatvCamFallback && child.complete && child.naturalWidth > 40) {
+                const src = child.src || '';
+                if (src.indexOf('camera_proxy') !== -1 && src.indexOf('camera_proxy_stream') === -1) {
+                  hasLoadedNativeImg = true;
+                }
+              }
+            });
+
+            const hostRoot = el.shadowRoot || el;
+            const existing = hostRoot.querySelector('img[data-hatv-cam-fallback="1"]');
+            if (hasLiveVideo || hasLoadedNativeImg) {
+              if (existing) existing.remove();
+              return;
+            }
+
+            const snapUrl = pic + (pic.indexOf('?') === -1 ? '?' : '&') + '_hatv=' + ts;
+            if (existing) {
+              existing.src = snapUrl;
+            } else {
+              const img = document.createElement('img');
+              img.setAttribute('data-hatv-cam-fallback', '1');
+              img.src = snapUrl;
+              img.style.cssText = 'display:block;width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:12px;background:#0a0e18;cursor:pointer;';
+              hostRoot.appendChild(img);
+            }
+          }
+        });
+      }
+
+      if (!window.__HATV_CAM_TIMER__) {
+        window.__HATV_CAM_TIMER__ = setInterval(function() {
+          try { repairBlankCameras(); } catch (e) {}
+        }, 1500);
+        setTimeout(function() { try { repairBlankCameras(); } catch (e) {} }, 900);
+      }
+
+      // ---------- Public Controller API on window.__HATV__ (v9) ----------
       window.__HATV__ = {
-        version: 8,
+        version: 9,
 
         // Hold-to-adjust slider preview step (delta: -1 left, +1 right; stepPct: e.g. 5)
         sliderPreviewStep: function(delta, stepPct) {
@@ -1410,14 +1492,7 @@ enum HAWebControllerJS {
             return JSON.stringify({ ok: false, isTextInput: false, hasDialog: !!findActiveDialog(), label: '未命中元素' });
           }
 
-          // 1. Sidebar toggle button
-          if (isSidebarToggleEl(target)) {
-            const willOpen = toggleSidebarReliably();
-            setTimeout(updateCursorHoverHighlight, 280);
-            return JSON.stringify({ ok: true, isTextInput: false, hasDialog: !!findActiveDialog(), label: willOpen ? '已展开侧边栏' : '已收起侧边栏' });
-          }
-
-          // 2. Exact click on <input type="range"> (.lt-slider etc.)
+          // 1. Exact click on <input type="range"> (.lt-slider etc.)
           if (isRangeInput(leaf) || isRangeInput(target)) {
             const inp = isRangeInput(leaf) ? leaf : target;
             const r = inp.getBoundingClientRect();
