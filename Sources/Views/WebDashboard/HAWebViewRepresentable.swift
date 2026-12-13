@@ -112,6 +112,8 @@ final class HAWebViewController: GCEventViewController, UIGestureRecognizerDeleg
             attachedWebView = targetWebView
             targetWebView.frame = view.bounds
             targetWebView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            // Prevent tvOS WKWebView's built-in focus/gesture engine from stealing D-Pad or touchpad events!
+            targetWebView.isUserInteractionEnabled = false
             view.addSubview(targetWebView)
         }
 
@@ -232,9 +234,13 @@ final class HAWebViewController: GCEventViewController, UIGestureRecognizerDeleg
                 }
 
             case .menu:
-                handled = true
                 cancelSliderHold(commit: false)
-                manager.handleMenuPress()
+                // Only intercept Menu to exit Cursor Mode, full-screen camera, or open fine-control dialog.
+                // In normal D-Pad mode on main dashboard, let tvOS handle Menu natively (exit app)!
+                if manager.isCursorMode || manager.isCameraFullScreen || manager.isDialogOpen {
+                    handled = true
+                    manager.handleMenuPress()
+                }
 
             default:
                 break
@@ -267,8 +273,13 @@ final class HAWebViewController: GCEventViewController, UIGestureRecognizerDeleg
                     cancelSliderHold(commit: true)
                 }
 
-            case .upArrow, .downArrow, .menu:
+            case .upArrow, .downArrow:
                 handled = true
+
+            case .menu:
+                if manager.isCursorMode || manager.isCameraFullScreen || manager.isDialogOpen {
+                    handled = true
+                }
 
             case .select:
                 handled = true

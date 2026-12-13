@@ -75,7 +75,7 @@ enum HAWebControllerJS {
 
     static let runtimeScript: String = #"""
     (function() {
-      if (window.__HATV__ && window.__HATV__.version === 6) return;
+      if (window.__HATV__ && window.__HATV__.version === 7) return;
 
       const INTERACTIVE_TAGS = new Set([
         'BUTTON', 'A', 'INPUT', 'SELECT', 'TEXTAREA',
@@ -1034,9 +1034,9 @@ enum HAWebControllerJS {
         return true;
       }
 
-      // ---------- Public Controller API on window.__HATV__ (v6) ----------
+      // ---------- Public Controller API on window.__HATV__ (v7) ----------
       window.__HATV__ = {
-        version: 6,
+        version: 7,
 
         // Hold-to-adjust slider preview step (delta: -1 left, +1 right; stepPct: e.g. 5)
         sliderPreviewStep: function(delta, stepPct) {
@@ -1075,10 +1075,7 @@ enum HAWebControllerJS {
         },
 
         dpad: function(dir) {
-          // If sidebar is expanded -> full 2D spatial navigation across ALL screen elements
-          if (isSidebarExpanded() && !findActiveDialog()) {
-            return moveSpatial(dir);
-          }
+          const hasDlg = !!findActiveDialog();
 
           if (dir === 'up' || dir === 'down') {
             const delta = dir === 'down' ? 1 : -1;
@@ -1086,7 +1083,7 @@ enum HAWebControllerJS {
             if (!targets.length) {
               hideFocusRing();
               currentFocusEl = null;
-              return JSON.stringify({ ok: false, isSlider: false, label: '当前页面无可交互控件' });
+              return JSON.stringify({ ok: false, isSlider: false, hasDialog: hasDlg, label: '当前页面无可交互控件' });
             }
             let idx = currentFocusEl ? targets.indexOf(currentFocusEl) : -1;
             if (idx === -1) idx = delta > 0 ? 0 : targets.length - 1;
@@ -1105,51 +1102,49 @@ enum HAWebControllerJS {
               ok: true,
               action: 'focus',
               isSlider: slider,
+              hasDialog: hasDlg,
               label: getReadableLabel(currentFocusEl) + ' (' + (idx + 1) + '/' + targets.length + ')' + suffix
             });
           }
 
-          // Left / Right in collapsed sidebar mode -> switch tabs, leftmost + Left -> Expand Sidebar button
-          const menuBtn = findMenuButton();
-          const tabs = findLovelaceTabs();
-          const focusedOnMenuBtn = (currentFocusEl && menuBtn && currentFocusEl === menuBtn);
+          // Left / Right in D-Pad Mode ALWAYS switches top Lovelace tabs (never enters sidebar or header!)
+          if (hasDlg) {
+            return JSON.stringify({ ok: false, isSlider: false, hasDialog: true, label: '弹窗内请使用上下键选择' });
+          }
 
+          const tabs = findLovelaceTabs();
+          if (tabs.length <= 1) {
+            return JSON.stringify({ ok: false, isSlider: false, hasDialog: false, label: '当前仅 1 个标签页' });
+          }
+
+          const curIdx = getActiveTabIndex(tabs);
           if (dir === 'left') {
-            if (tabs.length === 0 || getActiveTabIndex(tabs) === 0) {
-              if (menuBtn) {
-                currentFocusEl = menuBtn;
-                syncFocusRing(360);
-                return JSON.stringify({ ok: true, action: 'sidebar_btn', isSlider: false, label: '展开侧边栏（按确认键展开）' });
-              }
-              return JSON.stringify({ ok: false, isSlider: false, label: '已在最左侧标签页' });
+            if (curIdx <= 0) {
+              return JSON.stringify({ ok: false, isSlider: false, hasDialog: false, label: '已在最左侧标签页' });
             }
-            const prevIdx = getActiveTabIndex(tabs) - 1;
+            const prevIdx = curIdx - 1;
             const prevTab = tabs[prevIdx];
             performNativeClick(prevTab);
             currentFocusEl = null;
             hideFocusRing();
             setTimeout(function() { window.__HATV__.dpad('down'); }, 320);
-            return JSON.stringify({ ok: true, action: 'tab', isSlider: false, label: '标签页：' + (getReadableLabel(prevTab) || ('第 ' + (prevIdx + 1) + ' 页')) });
+            return JSON.stringify({ ok: true, action: 'tab', isSlider: false, hasDialog: false, label: '标签页：' + (getReadableLabel(prevTab) || ('第 ' + (prevIdx + 1) + ' 页')) });
           }
 
           if (dir === 'right') {
-            if (focusedOnMenuBtn) {
-              currentFocusEl = null;
-              return window.__HATV__.dpad('down');
+            if (curIdx >= tabs.length - 1) {
+              return JSON.stringify({ ok: false, isSlider: false, hasDialog: false, label: '已在最右侧标签页' });
             }
-            if (tabs.length <= 1) return JSON.stringify({ ok: false, isSlider: false, label: '当前仅 1 个标签页' });
-            const curIdx = getActiveTabIndex(tabs);
-            const nextIdx = Math.min(tabs.length - 1, curIdx + 1);
-            if (nextIdx === curIdx) return JSON.stringify({ ok: false, isSlider: false, label: '已在最右侧标签页' });
+            const nextIdx = curIdx + 1;
             const nextTab = tabs[nextIdx];
             performNativeClick(nextTab);
             currentFocusEl = null;
             hideFocusRing();
             setTimeout(function() { window.__HATV__.dpad('down'); }, 320);
-            return JSON.stringify({ ok: true, action: 'tab', isSlider: false, label: '标签页：' + (getReadableLabel(nextTab) || ('第 ' + (nextIdx + 1) + ' 页')) });
+            return JSON.stringify({ ok: true, action: 'tab', isSlider: false, hasDialog: false, label: '标签页：' + (getReadableLabel(nextTab) || ('第 ' + (nextIdx + 1) + ' 页')) });
           }
 
-          return JSON.stringify({ ok: false, isSlider: false });
+          return JSON.stringify({ ok: false, isSlider: false, hasDialog: hasDlg });
         },
 
         clickFocused: function() {
@@ -1225,8 +1220,9 @@ enum HAWebControllerJS {
 
         // Normalized (nx, ny in 0..1) -> exact CSS viewport coordinates!
         cmN: function(nx, ny) {
-          const x = nx * window.innerWidth;
-          const y = ny * window.innerHeight;
+          const z = parseFloat(document.documentElement && document.documentElement.style.zoom) || 1.0;
+          const x = (nx * window.innerWidth) / z;
+          const y = (ny * window.innerHeight) / z;
           const el = deepElementFromPoint(x, y);
           if (el) {
             const mv = { bubbles: true, composed: true, view: window, clientX: x, clientY: y, buttons: 0 };
@@ -1234,28 +1230,29 @@ enum HAWebControllerJS {
             el.dispatchEvent(new MouseEvent('mousemove', mv));
           }
           const edge = 60;
-          if (y < edge) {
+          if (ny * window.innerHeight < edge) {
             const sc = findBestScrollContainer();
-            if (sc) sc.scrollTop -= 22;
-          } else if (y > window.innerHeight - edge) {
+            if (sc) sc.scrollTop -= 24;
+          } else if (ny * window.innerHeight > window.innerHeight - edge) {
             const sc = findBestScrollContainer();
-            if (sc) sc.scrollTop += 22;
+            if (sc) sc.scrollTop += 24;
           }
         },
 
         cursorClickN: function(nx, ny) {
           if (fullScreenCamOverlay) return toggleCameraMute();
-          const x = nx * window.innerWidth;
-          const y = ny * window.innerHeight;
+          const z = parseFloat(document.documentElement && document.documentElement.style.zoom) || 1.0;
+          const x = (nx * window.innerWidth) / z;
+          const y = (ny * window.innerHeight) / z;
           const leaf = deepElementFromPoint(x, y);
-          if (!leaf) return JSON.stringify({ ok: false, isTextInput: false });
+          if (!leaf) return JSON.stringify({ ok: false, isTextInput: false, hasDialog: !!findActiveDialog(), label: '未命中元素' });
 
-          // 1. Check for sidebar menu/toggle button
+          // 1. Check for sidebar toggle button
           let walk = leaf;
           for (let i = 0; i < 6 && walk; i++) {
             if (isSidebarToggleEl(walk)) {
               const willOpen = toggleSidebarReliably();
-              return JSON.stringify({ ok: true, isTextInput: false, label: willOpen ? '已展开侧边栏' : '已收起侧边栏' });
+              return JSON.stringify({ ok: true, isTextInput: false, hasDialog: !!findActiveDialog(), label: willOpen ? '已展开侧边栏' : '已收起侧边栏' });
             }
             walk = walk.parentElement || (walk.getRootNode && walk.getRootNode().host);
           }
@@ -1270,7 +1267,7 @@ enum HAWebControllerJS {
             leaf.value = String(val);
             leaf.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
             leaf.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-            return JSON.stringify({ ok: true, isTextInput: false, label: getReadableLabel(leaf) });
+            return JSON.stringify({ ok: true, isTextInput: false, hasDialog: !!findActiveDialog(), label: getReadableLabel(leaf) });
           }
 
           // 3. Exact click on JiaCoverCard #winBox
@@ -1281,7 +1278,7 @@ enum HAWebControllerJS {
                 box.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, composed: true, pointerId: 1, clientX: x, clientY: y }));
                 box.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, composed: true, pointerId: 1, clientX: x, clientY: y }));
               } catch (e) {}
-              return JSON.stringify({ ok: true, isTextInput: false, label: getReadableLabel(box) });
+              return JSON.stringify({ ok: true, isTextInput: false, hasDialog: !!findActiveDialog(), label: getReadableLabel(box) });
             }
             box = box.parentElement;
           }
@@ -1291,34 +1288,68 @@ enum HAWebControllerJS {
           for (let i = 0; i < 6 && camCheck; i++) {
             if (isCameraElement(camCheck)) {
               openCameraFullScreen(camCheck);
-              return JSON.stringify({ ok: true, isCameraFullScreen: true, label: getReadableLabel(camCheck) });
+              return JSON.stringify({ ok: true, isCameraFullScreen: true, hasDialog: !!findActiveDialog(), label: getReadableLabel(camCheck) });
             }
             camCheck = camCheck.parentElement || (camCheck.getRootNode && camCheck.getRootNode().host);
           }
 
-          // 5. Climb from SVG/icon leaf to nearest real clickable button/anchor/tile and perform ONE native click!
-          const target = isTextInput(leaf) ? leaf : findNearestClickable(leaf);
-          performNativeClick(target, x, y);
+          // 5. True browser mouse click:
+          //    - If leaf is inside a native anchor/button/tab/list-item/switch within 6 levels, click that element natively.
+          //    - Otherwise dispatch full mouse+click event chain directly on the exact leaf (or nearest HTMLElement for SVG),
+          //      so ANY custom card or div listener works just like a desktop browser!
+          const NATIVE_CLICK_TAGS = new Set([
+            'A', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA',
+            'HA-ICON-BUTTON', 'HA-BUTTON', 'HA-SWITCH', 'HA-CONTROL-SWITCH',
+            'HA-MD-LIST-ITEM', 'HA-LIST-ITEM', 'MD-LIST-ITEM',
+            'HA-TAB-GROUP-TAB', 'PAPER-TAB', 'SL-TAB', 'HA-TAB',
+            'HA-CONTROL-BUTTON', 'HA-CHIP'
+          ]);
+          let nativeTarget = null;
+          let probe = leaf;
+          for (let i = 0; i < 6 && probe; i++) {
+            const pt = (probe.tagName || '').toUpperCase();
+            const pr = (probe.getAttribute && probe.getAttribute('role') || '').toLowerCase();
+            if (NATIVE_CLICK_TAGS.has(pt) || pr === 'button' || pr === 'tab' || pr === 'link' || pr === 'switch') {
+              nativeTarget = probe;
+              break;
+            }
+            probe = probe.parentElement || (probe.getRootNode && probe.getRootNode().host);
+          }
 
-          if (isTextInput(target)) {
-            lastInputEl = target;
+          let clickedEl = nativeTarget || leaf;
+          // SVGElement in Safari/WebKit lacks .click(); climb to nearest HTMLElement if no nativeTarget
+          if (!nativeTarget) {
+            let htmlProbe = leaf;
+            let guard = 0;
+            while (htmlProbe && typeof htmlProbe.click !== 'function' && guard < 8) {
+              guard++;
+              htmlProbe = htmlProbe.parentElement || (htmlProbe.getRootNode && htmlProbe.getRootNode().host);
+            }
+            if (htmlProbe) clickedEl = htmlProbe;
+          }
+
+          performNativeClick(clickedEl, x, y);
+
+          if (isTextInput(clickedEl)) {
+            lastInputEl = clickedEl;
             return JSON.stringify({
-              ok: true, isTextInput: true,
-              value: target.value || '',
-              placeholder: target.getAttribute('placeholder') || target.getAttribute('aria-label') || ''
+              ok: true, isTextInput: true, hasDialog: !!findActiveDialog(),
+              value: clickedEl.value || '',
+              placeholder: clickedEl.getAttribute('placeholder') || clickedEl.getAttribute('aria-label') || ''
             });
           }
-          return JSON.stringify({ ok: true, isTextInput: false, label: getReadableLabel(target) });
+          return JSON.stringify({ ok: true, isTextInput: false, hasDialog: !!findActiveDialog(), label: '点击：' + getReadableLabel(clickedEl) });
         },
 
         cursorHoldN: function(nx, ny) {
-          const x = nx * window.innerWidth;
-          const y = ny * window.innerHeight;
+          const z = parseFloat(document.documentElement && document.documentElement.style.zoom) || 1.0;
+          const x = (nx * window.innerWidth) / z;
+          const y = (ny * window.innerHeight) / z;
           const leaf = deepElementFromPoint(x, y);
-          if (!leaf) return JSON.stringify({ ok: false });
+          if (!leaf) return JSON.stringify({ ok: false, hasDialog: !!findActiveDialog() });
           const target = findNearestClickable(leaf);
           dispatchHoldOrMoreInfo(target);
-          return JSON.stringify({ ok: true, label: getReadableLabel(target) });
+          return JSON.stringify({ ok: true, hasDialog: true, label: getReadableLabel(target) });
         },
 
         toggleCameraMute: function() {
@@ -1354,12 +1385,7 @@ enum HAWebControllerJS {
             hideFocusRing();
             return 'dialog_closed';
           }
-          if (isSidebarExpanded()) {
-            toggleSidebarReliably();
-            currentFocusEl = null;
-            hideFocusRing();
-            return 'sidebar_closed';
-          }
+          // Menu/Exit is NO LONGER tied to the sidebar — only closes camera or open HA dialog.
           return 'none';
         },
 

@@ -28,6 +28,7 @@ final class HAWebDashboardManager: ObservableObject {
     @Published var isCursorClicking: Bool = false
     @Published var isCameraFullScreen: Bool = false
     @Published var isFocusedOnSlider: Bool = false
+    @Published var isDialogOpen: Bool = false
     @Published var zoomScale: Double = 1.0
 
     @Published var showQuickBar: Bool = false
@@ -129,6 +130,7 @@ final class HAWebDashboardManager: ObservableObject {
         ensureRuntimeAndEval("window.__HATV__.dpad('\(direction)')") { [weak self] result in
             guard let self, let dict = Self.parseJSON(result) else { return }
             self.isFocusedOnSlider = (dict["isSlider"] as? Bool) ?? false
+            self.isDialogOpen = (dict["hasDialog"] as? Bool) ?? false
             let label = (dict["label"] as? String) ?? ""
             if !label.isEmpty {
                 self.showHUD(label, duration: 1.9)
@@ -174,6 +176,7 @@ final class HAWebDashboardManager: ObservableObject {
     func performDPadHoldSelect() {
         guard webView != nil, !isCursorMode, !isCameraFullScreen else { return }
         ensureRuntimeAndEval("window.__HATV__.holdFocused()") { [weak self] _ in
+            self?.isDialogOpen = true
             self?.showHUD("已展开精细控制面板", duration: 1.5)
         }
     }
@@ -196,6 +199,7 @@ final class HAWebDashboardManager: ObservableObject {
         flashCursorClick()
         let (nx, ny) = normalizedCursorCoords()
         ensureRuntimeAndEval("window.__HATV__.cursorHoldN(\(nx), \(ny))") { [weak self] _ in
+            self?.isDialogOpen = true
             self?.showHUD("已展开精细控制面板", duration: 1.5)
         }
     }
@@ -265,13 +269,11 @@ final class HAWebDashboardManager: ObservableObject {
                 self.isCameraFullScreen = false
                 self.showHUD("已退出全屏监控", duration: 1.4)
             case "dialog_closed":
+                self.isDialogOpen = false
                 self.isFocusedOnSlider = false
                 self.showHUD("已关闭弹窗", duration: 1.2)
-            case "sidebar_closed":
-                self.isFocusedOnSlider = false
-                self.showHUD("已收起侧边栏", duration: 1.4)
             default:
-                self.showQuickBar = true
+                self.isDialogOpen = false
             }
         }
     }
@@ -301,6 +303,9 @@ final class HAWebDashboardManager: ObservableObject {
 
     private func handleClickResult(_ result: Any?) {
         guard let dict = Self.parseJSON(result) else { return }
+        if let hasDlg = dict["hasDialog"] as? Bool {
+            isDialogOpen = hasDlg
+        }
         if (dict["isCameraFullScreen"] as? Bool) == true {
             isCameraFullScreen = true
             showHUD("全屏监控 · 按静音键或播放键切换声音 · 退出键关闭", duration: 2.6)
@@ -312,8 +317,10 @@ final class HAWebDashboardManager: ObservableObject {
             showTextInputSheet = true
             return
         }
-        if let label = dict["label"] as? String, !label.isEmpty, label.contains("侧边栏") || label.contains("%") {
-            showHUD(label, duration: 1.4)
+        if let label = dict["label"] as? String, !label.isEmpty {
+            if isCursorMode || label.contains("侧边栏") || label.contains("%") {
+                showHUD(label, duration: 1.4)
+            }
         }
     }
 
@@ -333,7 +340,7 @@ final class HAWebDashboardManager: ObservableObject {
         guard let webView else { return }
         let wrapped = """
         (function() {
-          if (!window.__HATV__ || window.__HATV__.version !== 6) {
+          if (!window.__HATV__ || window.__HATV__.version !== 7) {
             \(HAWebControllerJS.runtimeScript)
           }
           return \(call);

@@ -137,7 +137,7 @@ struct HAWebDashboardScreen: View {
         .animation(.spring(response: 0.26, dampingFraction: 0.84), value: manager.showQuickBar)
         .onAppear {
             manager.ensureWebView(config: store.config)
-            manager.showHUD("方向键模式：左右切标签/长按调条 · 上下切按钮 · 长按播放键开光标", duration: 3.6)
+            manager.showHUD("按键模式：左右切标签 · 上下切控件 · 确认/长按精细 · 长按播放键开光标 · 退出键退应用", duration: 3.8)
         }
         .onChange(of: store.config.baseURLString) { _, _ in
             manager.rebuildAndReload(config: store.config)
