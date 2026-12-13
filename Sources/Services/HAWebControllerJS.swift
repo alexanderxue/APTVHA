@@ -60,12 +60,11 @@ enum HAWebControllerJS {
                 window.localStorage.setItem('hassTokens', payload);
               }
             }
-            // One-time cleanup: undo v3/v4 forced "always_hidden" so native HA sidebar layout is restored
-            if (!window.localStorage.getItem('__hatv_sidebar_restored_v5')) {
-              if (window.localStorage.getItem('dockedSidebar') === '"always_hidden"') {
-                window.localStorage.removeItem('dockedSidebar');
-              }
-              window.localStorage.setItem('__hatv_sidebar_restored_v5', '1');
+            // One-time migration (v6): use HA's native collapsed icon-rail ("auto") by default
+            // so the sidebar starts collapsed without overlapping top tabs.
+            if (!window.localStorage.getItem('__hatv_sidebar_v6')) {
+              window.localStorage.setItem('dockedSidebar', '"auto"');
+              window.localStorage.setItem('__hatv_sidebar_v6', '1');
             }
           } catch (e) {}
         })();
@@ -76,7 +75,7 @@ enum HAWebControllerJS {
 
     static let runtimeScript: String = #"""
     (function() {
-      if (window.__HATV__ && window.__HATV__.version === 5) return;
+      if (window.__HATV__ && window.__HATV__.version === 6) return;
 
       const INTERACTIVE_TAGS = new Set([
         'BUTTON', 'A', 'INPUT', 'SELECT', 'TEXTAREA',
@@ -86,7 +85,7 @@ enum HAWebControllerJS {
         'HA-CHIP', 'HA-ASSIST-CHIP', 'HA-MENU-BUTTON',
         'HA-MD-LIST-ITEM', 'HA-LIST-ITEM', 'MD-LIST-ITEM',
         'PAPER-ICON-BUTTON', 'PAPER-ITEM', 'PAPER-TAB',
-        'SL-TAB', 'HA-TAB', 'HUI-GENERIC-ENTITY-ROW', 'MWC-BUTTON',
+        'SL-TAB', 'HA-TAB', 'HA-TAB-GROUP-TAB', 'HUI-GENERIC-ENTITY-ROW', 'MWC-BUTTON',
         'MWC-ICON-BUTTON', 'MD-FILLED-BUTTON', 'MD-TEXT-BUTTON', 'SL-BUTTON',
         'MUSHROOM-BUTTON', 'MUSHROOM-SHAPE-ICON', 'HA-CONTROL-NUMBER-BUTTONS',
         'HA-USER-BADGE', 'BUTTON-CARD'
@@ -425,22 +424,82 @@ enum HAWebControllerJS {
         return found;
       }
 
+      function findSidebar() {
+        const main = findHomeAssistantMain();
+        if (main && main.shadowRoot) {
+          const s = main.shadowRoot.querySelector('ha-sidebar');
+          if (s) return s;
+        }
+        let found = null;
+        walkShadowTree(document.documentElement, function(el) {
+          if (!found && (el.tagName || '').toUpperCase() === 'HA-SIDEBAR') found = el;
+        });
+        return found;
+      }
+
       function isSidebarExpanded() {
         const drawer = findDrawer();
         if (drawer && (drawer.open === true || drawer.hasAttribute('open'))) {
           return true;
         }
-        let expanded = false;
-        walkShadowTree(document.documentElement, function(el) {
-          if ((el.tagName || '').toUpperCase() === 'HA-SIDEBAR') {
-            const r = el.getBoundingClientRect();
-            // Docked or open sidebar visible at > 100px width
-            if (r.width >= 100 && r.right >= 100 && r.left >= -20) {
-              expanded = true;
-            }
+        const sidebar = findSidebar();
+        if (sidebar) {
+          if (sidebar.alwaysExpand === true) return true;
+          const r = sidebar.getBoundingClientRect();
+          // Native HA collapsed icon rail is ~55px; expanded docked sidebar is ~255px
+          if (r.width >= 120 && r.right >= 120 && r.left >= -20) {
+            return true;
           }
+        }
+        return false;
+      }
+
+      function findMenuButton() {
+        // 1. Narrow/modal mode: <ha-menu-button> in header
+        let btn = null;
+        walkShadowTree(document.documentElement, function(el) {
+          if (btn) return;
+          if ((el.tagName || '').toUpperCase() === 'HA-MENU-BUTTON' && isVisible(el)) btn = el;
         });
-        return expanded;
+        if (btn) return btn;
+
+        // 2. Desktop mode (HA 2026): top-left <ha-icon-button> inside <ha-sidebar> ("侧边栏切换")
+        const sidebar = findSidebar();
+        if (sidebar && sidebar.shadowRoot) {
+          walkShadowTree(sidebar.shadowRoot, function(el) {
+            if (btn) return;
+            const tag = (el.tagName || '').toUpperCase();
+            if (tag === 'HA-ICON-BUTTON' && isVisible(el)) {
+              const r = el.getBoundingClientRect();
+              if (r.left < 64 && r.top < 64) btn = el;
+            }
+          });
+          if (btn) return btn;
+          walkShadowTree(sidebar.shadowRoot, function(el) {
+            if (btn) return;
+            const tag = (el.tagName || '').toUpperCase();
+            if (tag === 'BUTTON' && isVisible(el)) {
+              const r = el.getBoundingClientRect();
+              if (r.left < 64 && r.top < 64) btn = el;
+            }
+          });
+        }
+        return btn;
+      }
+
+      function isSidebarToggleEl(el) {
+        if (!el) return false;
+        const menuBtn = findMenuButton();
+        if (menuBtn && (el === menuBtn || (menuBtn.shadowRoot && menuBtn.shadowRoot.contains(el)))) {
+          return true;
+        }
+        const tag = (el.tagName || '').toUpperCase();
+        if (tag === 'HA-MENU-BUTTON') return true;
+        const label = ((el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title'))) || '').toLowerCase();
+        if (label.indexOf('侧边栏') !== -1 || label.indexOf('sidebar') !== -1 || label.indexOf('toggle menu') !== -1) {
+          return true;
+        }
+        return false;
       }
 
       function toggleSidebarReliably() {
@@ -450,45 +509,32 @@ enum HAWebControllerJS {
         const menuBtn = findMenuButton();
 
         if (menuBtn) {
-          const innerBtn = menuBtn.shadowRoot && menuBtn.shadowRoot.querySelector('ha-icon-button, button');
-          if (innerBtn) performNativeClick(innerBtn);
-          else menuBtn.dispatchEvent(new CustomEvent('hass-toggle-menu', { bubbles: true, composed: true }));
+          performNativeClick(menuBtn);
         } else if (main) {
           main.dispatchEvent(new CustomEvent('hass-toggle-menu', { bubbles: true, composed: true }));
         }
 
         setTimeout(function() {
-          if (isSidebarExpanded() === wasOpen && drawer) {
-            try {
-              drawer.open = !wasOpen;
-              if (!wasOpen) drawer.setAttribute('open', '');
-              else drawer.removeAttribute('open');
-            } catch (e) {}
+          if (isSidebarExpanded() === wasOpen) {
+            if (main) {
+              try {
+                main.dispatchEvent(new CustomEvent('hass-dock-sidebar', {
+                  bubbles: true,
+                  composed: true,
+                  detail: { dock: wasOpen ? 'auto' : 'docked' }
+                }));
+              } catch (e) {}
+            }
+            if (drawer && drawer.type === 'modal') {
+              try {
+                drawer.open = !wasOpen;
+                if (!wasOpen) drawer.setAttribute('open', '');
+                else drawer.removeAttribute('open');
+              } catch (e) {}
+            }
           }
-        }, 90);
+        }, 120);
         return !wasOpen;
-      }
-
-      function findMenuButton() {
-        let btn = null;
-        walkShadowTree(document.documentElement, function(el) {
-          if (btn) return;
-          if ((el.tagName || '').toUpperCase() === 'HA-MENU-BUTTON' && isVisible(el)) btn = el;
-        });
-        if (!btn) {
-          const huiRoot = findHuiRoot();
-          if (huiRoot && huiRoot.shadowRoot) {
-            walkShadowTree(huiRoot.shadowRoot, function(el) {
-              if (btn) return;
-              const tag = (el.tagName || '').toUpperCase();
-              if ((tag === 'HA-ICON-BUTTON' || tag === 'BUTTON') && isVisible(el)) {
-                const r = el.getBoundingClientRect();
-                if (r.left < 120 && r.top < 120) btn = el;
-              }
-            });
-          }
-        }
-        return btn;
       }
 
       function findActiveDialog() {
@@ -537,7 +583,7 @@ enum HAWebControllerJS {
         walkShadowTree(searchRoot, function(el) {
           const tag = (el.tagName || '').toUpperCase();
           const role = (el.getAttribute && el.getAttribute('role') || '').toLowerCase();
-          const isTab = (tag === 'PAPER-TAB' || tag === 'SL-TAB' || tag === 'HA-TAB' || role === 'tab');
+          const isTab = (tag === 'PAPER-TAB' || tag === 'SL-TAB' || tag === 'HA-TAB' || tag === 'HA-TAB-GROUP-TAB' || role === 'tab');
           if (isTab && isVisible(el) && !seen.has(el)) {
             const r = el.getBoundingClientRect();
             if (r.top < 160 && r.width >= 24 && r.height >= 20) {
@@ -771,7 +817,7 @@ enum HAWebControllerJS {
         }, function(el) {
           if (includeAllScreenElements || dialog) return false;
           const tag = (el.tagName || '').toUpperCase();
-          return tag === 'HA-TABS' || tag === 'SL-TAB-GROUP' || tag === 'PAPER-TABS' || tag === 'HA-SIDEBAR';
+          return tag === 'HA-TABS' || tag === 'SL-TAB-GROUP' || tag === 'HA-TAB-GROUP' || tag === 'PAPER-TABS' || tag === 'HA-SIDEBAR';
         });
 
         const deduped = [];
@@ -988,9 +1034,9 @@ enum HAWebControllerJS {
         return true;
       }
 
-      // ---------- Public Controller API on window.__HATV__ (v5) ----------
+      // ---------- Public Controller API on window.__HATV__ (v6) ----------
       window.__HATV__ = {
-        version: 5,
+        version: 6,
 
         // Hold-to-adjust slider preview step (delta: -1 left, +1 right; stepPct: e.g. 5)
         sliderPreviewStep: function(delta, stepPct) {
@@ -1115,7 +1161,7 @@ enum HAWebControllerJS {
           const target = currentFocusEl;
           const menuBtn = findMenuButton();
 
-          if ((menuBtn && target === menuBtn) || (target.tagName || '').toUpperCase() === 'HA-MENU-BUTTON') {
+          if (isSidebarToggleEl(target)) {
             const willOpen = toggleSidebarReliably();
             setTimeout(function() {
               currentFocusEl = null;
@@ -1204,10 +1250,10 @@ enum HAWebControllerJS {
           const leaf = deepElementFromPoint(x, y);
           if (!leaf) return JSON.stringify({ ok: false, isTextInput: false });
 
-          // 1. Check for sidebar menu button
+          // 1. Check for sidebar menu/toggle button
           let walk = leaf;
           for (let i = 0; i < 6 && walk; i++) {
-            if ((walk.tagName || '').toUpperCase() === 'HA-MENU-BUTTON') {
+            if (isSidebarToggleEl(walk)) {
               const willOpen = toggleSidebarReliably();
               return JSON.stringify({ ok: true, isTextInput: false, label: willOpen ? '已展开侧边栏' : '已收起侧边栏' });
             }
