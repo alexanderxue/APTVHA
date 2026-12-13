@@ -187,46 +187,39 @@ final class HAWebDashboardManager: ObservableObject {
             toggleCameraMute()
             return
         }
-        flashCursorClick()
-        let (nx, ny) = normalizedCursorCoords()
-        ensureRuntimeAndEval("window.__HATV__.cursorClickN(\(nx), \(ny))") { [weak self] result in
+        ensureRuntimeAndEval("window.__HATV__.cursorClick()") { [weak self] result in
             self?.handleClickResult(result)
         }
     }
 
     func performCursorHold() {
         guard webView != nil, isCursorMode, !isCameraFullScreen else { return }
-        flashCursorClick()
-        let (nx, ny) = normalizedCursorCoords()
-        ensureRuntimeAndEval("window.__HATV__.cursorHoldN(\(nx), \(ny))") { [weak self] _ in
+        ensureRuntimeAndEval("window.__HATV__.cursorHold()") { [weak self] _ in
             self?.isDialogOpen = true
             self?.showHUD("已展开精细控制面板", duration: 1.5)
         }
     }
 
-    // MARK: - Touchpad Pan (Cursor Mode ONLY — Disabled in D-Pad Mode!)
+    // MARK: - Touchpad Pan (Cursor Mode ONLY — Drives DOM-Native Cursor Directly!)
+
+    private var pendingCursorDX: Double = 0
+    private var pendingCursorDY: Double = 0
 
     func handleTouchpadPan(translation: CGSize) {
         guard webView != nil, isCursorMode, !isCameraFullScreen else { return }
 
-        let nx = min(max(cursorPosition.x + translation.width * 1.45, 2), max(100, viewportSize.width - 2))
-        let ny = min(max(cursorPosition.y + translation.height * 1.45, 2), max(100, viewportSize.height - 2))
-        cursorPosition = CGPoint(x: nx, y: ny)
+        pendingCursorDX += Double(translation.width) * 1.25
+        pendingCursorDY += Double(translation.height) * 1.25
 
         let now = Date().timeIntervalSinceReferenceDate
-        if now - lastCursorJSTime >= 0.035 {
+        if now - lastCursorJSTime >= 0.016 {
             lastCursorJSTime = now
-            let (rx, ry) = normalizedCursorCoords()
-            evalFast("window.__HATV__&&window.__HATV__.cmN(\(rx),\(ry))")
+            let dx = String(format: "%.1f", pendingCursorDX)
+            let dy = String(format: "%.1f", pendingCursorDY)
+            pendingCursorDX = 0
+            pendingCursorDY = 0
+            evalFast("window.__HATV__&&window.__HATV__.cmDelta(\(dx),\(dy))")
         }
-    }
-
-    private func normalizedCursorCoords() -> (String, String) {
-        let w = max(1.0, viewportSize.width)
-        let h = max(1.0, viewportSize.height)
-        let rx = min(max(cursorPosition.x / w, 0.0), 1.0)
-        let ry = min(max(cursorPosition.y / h, 0.0), 1.0)
-        return (String(format: "%.5f", rx), String(format: "%.5f", ry))
     }
 
     // MARK: - Camera Mute / Menu / Sidebar / Zoom
@@ -340,7 +333,7 @@ final class HAWebDashboardManager: ObservableObject {
         guard let webView else { return }
         let wrapped = """
         (function() {
-          if (!window.__HATV__ || window.__HATV__.version !== 7) {
+          if (!window.__HATV__ || window.__HATV__.version !== 8) {
             \(HAWebControllerJS.runtimeScript)
           }
           return \(call);

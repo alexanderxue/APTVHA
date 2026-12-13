@@ -53,17 +53,8 @@ struct HAWebDashboardScreen: View {
                     .allowsHitTesting(false)
                 }
 
-                // Instant Desktop Arrow Mouse Cursor (ONLY visible in Cursor Mode)
+                // Subtle corner indicator (arrow pointer itself is rendered inside DOM at exact click pixel!)
                 if manager.isCursorMode {
-                    DesktopMousePointer(isClicking: manager.isCursorClicking)
-                        // Offset by half the cursor frame so the exact top-left arrow TIP sits at cursorPosition!
-                        .position(
-                            x: manager.cursorPosition.x + 14,
-                            y: manager.cursorPosition.y + 18
-                        )
-                        .allowsHitTesting(false)
-
-                    // Subtle corner indicator
                     VStack {
                         HStack {
                             Spacer()

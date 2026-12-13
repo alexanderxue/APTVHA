@@ -75,7 +75,7 @@ enum HAWebControllerJS {
 
     static let runtimeScript: String = #"""
     (function() {
-      if (window.__HATV__ && window.__HATV__.version === 7) return;
+      if (window.__HATV__ && window.__HATV__.version === 8) return;
 
       const INTERACTIVE_TAGS = new Set([
         'BUTTON', 'A', 'INPUT', 'SELECT', 'TEXTAREA',
@@ -105,6 +105,12 @@ enum HAWebControllerJS {
       let lastInputEl = null;
       let syncRafId = 0;
       let syncUntil = 0;
+
+      // DOM-native Mouse Cursor state (exact same CSS pixel space as elementFromPoint -> 0px offset!)
+      let cursorActive = false;
+      let cursorX = Math.round(window.innerWidth * 0.5);
+      let cursorY = Math.round(window.innerHeight * 0.5);
+      let cursorHoverTimer = 0;
 
       // Active slider hold preview state (commits ONLY on key release!)
       let sliderPreviewEl = null;
@@ -206,7 +212,7 @@ enum HAWebControllerJS {
         const children = root.children || [];
         for (let i = 0; i < children.length; i++) {
           const el = children[i];
-          if (el.id === '__hatv_focus_ring__' || el.id === '__hatv_cam_fullscreen__') continue;
+          if (el.id === '__hatv_focus_ring__' || el.id === '__hatv_cam_fullscreen__' || el.id === '__hatv_cursor__' || el.id === '__hatv_cursor_hover__' || el.id === '__hatv_cursor_ripple__') continue;
           if (skipPredicate && skipPredicate(el)) continue;
           visitor(el);
           if (el.shadowRoot) {
@@ -1034,9 +1040,129 @@ enum HAWebControllerJS {
         return true;
       }
 
-      // ---------- Public Controller API on window.__HATV__ (v7) ----------
+      // ---------- DOM-Native Desktop Mouse Cursor (Exact 0px Offset!) ----------
+      function ensureDomCursor() {
+        let el = document.getElementById('__hatv_cursor__');
+        if (!el && document.documentElement) {
+          el = document.createElement('div');
+          el.id = '__hatv_cursor__';
+          el.style.cssText = [
+            'position: fixed',
+            'left: 0px',
+            'top: 0px',
+            'width: 30px',
+            'height: 38px',
+            'pointer-events: none',
+            'z-index: 2147483647',
+            'display: none',
+            'will-change: transform',
+            'filter: drop-shadow(0 2px 4px rgba(0,0,0,0.65))'
+          ].join(';');
+          // Crisp macOS-style arrow whose exact tip sits at (0, 0)
+          el.innerHTML = '<svg width="30" height="38" viewBox="0 0 30 38" xmlns="http://www.w3.org/2000/svg"><path d="M1 1 L1 30 L9 23 L15 35 L20 32 L14 20 L25 19 Z" fill="#111111" stroke="#FFFFFF" stroke-width="2.2" stroke-linejoin="round"/></svg>';
+          document.documentElement.appendChild(el);
+        }
+        return el;
+      }
+
+      function ensureCursorHoverBox() {
+        let el = document.getElementById('__hatv_cursor_hover__');
+        if (!el && document.documentElement) {
+          el = document.createElement('div');
+          el.id = '__hatv_cursor_hover__';
+          el.style.cssText = [
+            'position: fixed',
+            'pointer-events: none',
+            'z-index: 2147483645',
+            'border-radius: 10px',
+            'border: 2.5px solid rgba(24, 188, 242, 0.85)',
+            'background: rgba(24, 188, 242, 0.10)',
+            'box-sizing: border-box',
+            'display: none',
+            'transition: left 0.06s linear, top 0.06s linear, width 0.06s linear, height 0.06s linear'
+          ].join(';');
+          document.documentElement.appendChild(el);
+        }
+        return el;
+      }
+
+      function flashDomCursorRipple(x, y) {
+        if (!document.documentElement) return;
+        let rp = document.getElementById('__hatv_cursor_ripple__');
+        if (!rp) {
+          rp = document.createElement('div');
+          rp.id = '__hatv_cursor_ripple__';
+          rp.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483646;width:28px;height:28px;margin-left:-14px;margin-top:-14px;border-radius:50%;border:3px solid #18BCF2;background:rgba(24,188,242,0.25);transition:transform 0.22s ease-out,opacity 0.22s ease-out;';
+          document.documentElement.appendChild(rp);
+        }
+        rp.style.transition = 'none';
+        rp.style.left = x + 'px';
+        rp.style.top = y + 'px';
+        rp.style.transform = 'scale(0.45)';
+        rp.style.opacity = '1';
+        void rp.offsetWidth;
+        rp.style.transition = 'transform 0.22s ease-out,opacity 0.22s ease-out';
+        rp.style.transform = 'scale(1.55)';
+        rp.style.opacity = '0';
+      }
+
+      function resolveClickTargetAt(x, y) {
+        const leaf = deepElementFromPoint(x, y);
+        if (!leaf) return { leaf: null, target: null };
+        const NATIVE_CLICK_TAGS = new Set([
+          'A', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA',
+          'HA-ICON-BUTTON', 'HA-BUTTON', 'HA-SWITCH', 'HA-CONTROL-SWITCH',
+          'HA-MD-LIST-ITEM', 'HA-LIST-ITEM', 'MD-LIST-ITEM',
+          'HA-TAB-GROUP-TAB', 'PAPER-TAB', 'SL-TAB', 'HA-TAB',
+          'HA-CONTROL-BUTTON', 'HA-CHIP'
+        ]);
+        let nativeTarget = null;
+        let probe = leaf;
+        for (let i = 0; i < 6 && probe; i++) {
+          const pt = (probe.tagName || '').toUpperCase();
+          const pr = (probe.getAttribute && probe.getAttribute('role') || '').toLowerCase();
+          if (NATIVE_CLICK_TAGS.has(pt) || pr === 'button' || pr === 'tab' || pr === 'link' || pr === 'switch' || isDraggableSlider(probe) || isCameraElement(probe) || isSidebarToggleEl(probe)) {
+            nativeTarget = probe;
+            break;
+          }
+          probe = probe.parentElement || (probe.getRootNode && probe.getRootNode().host);
+        }
+        if (nativeTarget) return { leaf: leaf, target: nativeTarget };
+        const nearest = findNearestClickable(leaf);
+        if (nearest && nearest !== leaf && isInteractiveElement(nearest)) {
+          return { leaf: leaf, target: nearest };
+        }
+        let htmlProbe = leaf;
+        let guard = 0;
+        while (htmlProbe && typeof htmlProbe.click !== 'function' && guard < 8) {
+          guard++;
+          htmlProbe = htmlProbe.parentElement || (htmlProbe.getRootNode && htmlProbe.getRootNode().host);
+        }
+        return { leaf: leaf, target: htmlProbe || leaf };
+      }
+
+      function updateCursorHoverHighlight() {
+        const box = ensureCursorHoverBox();
+        if (!box || !cursorActive) return;
+        const resolved = resolveClickTargetAt(cursorX, cursorY);
+        const t = resolved.target;
+        if (t && isInteractiveElement(t)) {
+          const r = t.getBoundingClientRect();
+          if (r.width >= 8 && r.height >= 4 && r.width < window.innerWidth * 0.88 && r.height < window.innerHeight * 0.85) {
+            box.style.left = Math.max(0, r.left - 3) + 'px';
+            box.style.top = Math.max(0, r.top - 3) + 'px';
+            box.style.width = (r.width + 6) + 'px';
+            box.style.height = (r.height + 6) + 'px';
+            box.style.display = 'block';
+            return;
+          }
+        }
+        box.style.display = 'none';
+      }
+
+      // ---------- Public Controller API on window.__HATV__ (v8) ----------
       window.__HATV__ = {
-        version: 7,
+        version: 8,
 
         // Hold-to-adjust slider preview step (delta: -1 left, +1 right; stepPct: e.g. 5)
         sliderPreviewStep: function(delta, stepPct) {
@@ -1207,147 +1333,142 @@ enum HAWebControllerJS {
           return JSON.stringify({ ok: true, label: getReadableLabel(currentFocusEl) });
         },
 
-        // ---------- Zero-Lag Normalized Desktop Mouse Cursor ----------
+        // ---------- DOM-Native Desktop Mouse Cursor (Exact 0px Offset!) ----------
         enterCursorMode: function() {
+          cursorActive = true;
           hideFocusRing();
+          cursorX = Math.max(16, Math.min(window.innerWidth - 16, cursorX || Math.round(window.innerWidth * 0.5)));
+          cursorY = Math.max(16, Math.min(window.innerHeight - 16, cursorY || Math.round(window.innerHeight * 0.5)));
+          const cur = ensureDomCursor();
+          if (cur) {
+            cur.style.display = 'block';
+            cur.style.transform = 'translate3d(' + cursorX + 'px,' + cursorY + 'px,0)';
+          }
+          updateCursorHoverHighlight();
         },
 
         exitCursorMode: function() {
+          cursorActive = false;
+          const cur = document.getElementById('__hatv_cursor__');
+          if (cur) cur.style.display = 'none';
+          const box = document.getElementById('__hatv_cursor_hover__');
+          if (box) box.style.display = 'none';
           if (currentFocusEl && currentFocusEl.isConnected) {
             syncFocusRing(280);
           }
         },
 
-        // Normalized (nx, ny in 0..1) -> exact CSS viewport coordinates!
-        cmN: function(nx, ny) {
-          const z = parseFloat(document.documentElement && document.documentElement.style.zoom) || 1.0;
-          const x = (nx * window.innerWidth) / z;
-          const y = (ny * window.innerHeight) / z;
-          const el = deepElementFromPoint(x, y);
+        // Move DOM cursor by relative delta (dx, dy) in CSS pixels
+        cmDelta: function(dx, dy) {
+          if (!cursorActive) this.enterCursorMode();
+          const maxW = Math.max(100, window.innerWidth - 2);
+          const maxH = Math.max(100, window.innerHeight - 2);
+          cursorX = Math.max(1, Math.min(maxW, cursorX + dx));
+          cursorY = Math.max(1, Math.min(maxH, cursorY + dy));
+
+          const cur = ensureDomCursor();
+          if (cur) {
+            cur.style.display = 'block';
+            cur.style.transform = 'translate3d(' + cursorX.toFixed(1) + 'px,' + cursorY.toFixed(1) + 'px,0)';
+          }
+
+          const el = deepElementFromPoint(cursorX, cursorY);
           if (el) {
-            const mv = { bubbles: true, composed: true, view: window, clientX: x, clientY: y, buttons: 0 };
+            const mv = { bubbles: true, composed: true, view: window, clientX: cursorX, clientY: cursorY, buttons: 0 };
             try { el.dispatchEvent(new PointerEvent('pointermove', Object.assign({ pointerId: 1, pointerType: 'mouse' }, mv))); } catch (e) {}
             el.dispatchEvent(new MouseEvent('mousemove', mv));
           }
-          const edge = 60;
-          if (ny * window.innerHeight < edge) {
+
+          if (!cursorHoverTimer) {
+            cursorHoverTimer = requestAnimationFrame(function() {
+              cursorHoverTimer = 0;
+              updateCursorHoverHighlight();
+            });
+          }
+
+          const edge = 56;
+          if (cursorY < edge) {
             const sc = findBestScrollContainer();
             if (sc) sc.scrollTop -= 24;
-          } else if (ny * window.innerHeight > window.innerHeight - edge) {
+          } else if (cursorY > window.innerHeight - edge) {
             const sc = findBestScrollContainer();
             if (sc) sc.scrollTop += 24;
           }
         },
 
-        cursorClickN: function(nx, ny) {
+        // Click at the EXACT DOM cursor tip (cursorX, cursorY)
+        cursorClick: function() {
           if (fullScreenCamOverlay) return toggleCameraMute();
-          const z = parseFloat(document.documentElement && document.documentElement.style.zoom) || 1.0;
-          const x = (nx * window.innerWidth) / z;
-          const y = (ny * window.innerHeight) / z;
-          const leaf = deepElementFromPoint(x, y);
-          if (!leaf) return JSON.stringify({ ok: false, isTextInput: false, hasDialog: !!findActiveDialog(), label: '未命中元素' });
+          const x = cursorX;
+          const y = cursorY;
+          flashDomCursorRipple(x, y);
 
-          // 1. Check for sidebar toggle button
-          let walk = leaf;
-          for (let i = 0; i < 6 && walk; i++) {
-            if (isSidebarToggleEl(walk)) {
-              const willOpen = toggleSidebarReliably();
-              return JSON.stringify({ ok: true, isTextInput: false, hasDialog: !!findActiveDialog(), label: willOpen ? '已展开侧边栏' : '已收起侧边栏' });
-            }
-            walk = walk.parentElement || (walk.getRootNode && walk.getRootNode().host);
+          const resolved = resolveClickTargetAt(x, y);
+          const leaf = resolved.leaf;
+          const target = resolved.target;
+          if (!leaf || !target) {
+            return JSON.stringify({ ok: false, isTextInput: false, hasDialog: !!findActiveDialog(), label: '未命中元素' });
+          }
+
+          // 1. Sidebar toggle button
+          if (isSidebarToggleEl(target)) {
+            const willOpen = toggleSidebarReliably();
+            setTimeout(updateCursorHoverHighlight, 280);
+            return JSON.stringify({ ok: true, isTextInput: false, hasDialog: !!findActiveDialog(), label: willOpen ? '已展开侧边栏' : '已收起侧边栏' });
           }
 
           // 2. Exact click on <input type="range"> (.lt-slider etc.)
-          if (isRangeInput(leaf)) {
-            const r = leaf.getBoundingClientRect();
+          if (isRangeInput(leaf) || isRangeInput(target)) {
+            const inp = isRangeInput(leaf) ? leaf : target;
+            const r = inp.getBoundingClientRect();
             const ratio = r.width > 0 ? Math.max(0, Math.min(1, (x - r.left) / r.width)) : 0.5;
-            const min = Number(leaf.min || 0);
-            const max = Number(leaf.max || 100);
+            const min = Number(inp.min || 0);
+            const max = Number(inp.max || 100);
             const val = Math.round(min + ratio * (max - min));
-            leaf.value = String(val);
-            leaf.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-            leaf.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-            return JSON.stringify({ ok: true, isTextInput: false, hasDialog: !!findActiveDialog(), label: getReadableLabel(leaf) });
+            inp.value = String(val);
+            inp.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+            inp.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+            return JSON.stringify({ ok: true, isTextInput: false, hasDialog: !!findActiveDialog(), label: getReadableLabel(inp) });
           }
 
           // 3. Exact click on JiaCoverCard #winBox
-          let box = leaf;
-          for (let i = 0; i < 4 && box; i++) {
-            if (isJiaCoverBox(box)) {
-              try {
-                box.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, composed: true, pointerId: 1, clientX: x, clientY: y }));
-                box.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, composed: true, pointerId: 1, clientX: x, clientY: y }));
-              } catch (e) {}
-              return JSON.stringify({ ok: true, isTextInput: false, hasDialog: !!findActiveDialog(), label: getReadableLabel(box) });
-            }
-            box = box.parentElement;
+          if (isJiaCoverBox(target) || isJiaCoverBox(leaf)) {
+            const box = isJiaCoverBox(target) ? target : leaf;
+            try {
+              box.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, composed: true, pointerId: 1, clientX: x, clientY: y }));
+              box.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, composed: true, pointerId: 1, clientX: x, clientY: y }));
+            } catch (e) {}
+            return JSON.stringify({ ok: true, isTextInput: false, hasDialog: !!findActiveDialog(), label: getReadableLabel(box) });
           }
 
           // 4. Camera card click -> full-screen camera
-          let camCheck = leaf;
-          for (let i = 0; i < 6 && camCheck; i++) {
-            if (isCameraElement(camCheck)) {
-              openCameraFullScreen(camCheck);
-              return JSON.stringify({ ok: true, isCameraFullScreen: true, hasDialog: !!findActiveDialog(), label: getReadableLabel(camCheck) });
-            }
-            camCheck = camCheck.parentElement || (camCheck.getRootNode && camCheck.getRootNode().host);
+          if (isCameraElement(target)) {
+            openCameraFullScreen(target);
+            return JSON.stringify({ ok: true, isCameraFullScreen: true, hasDialog: !!findActiveDialog(), label: getReadableLabel(target) });
           }
 
-          // 5. True browser mouse click:
-          //    - If leaf is inside a native anchor/button/tab/list-item/switch within 6 levels, click that element natively.
-          //    - Otherwise dispatch full mouse+click event chain directly on the exact leaf (or nearest HTMLElement for SVG),
-          //      so ANY custom card or div listener works just like a desktop browser!
-          const NATIVE_CLICK_TAGS = new Set([
-            'A', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA',
-            'HA-ICON-BUTTON', 'HA-BUTTON', 'HA-SWITCH', 'HA-CONTROL-SWITCH',
-            'HA-MD-LIST-ITEM', 'HA-LIST-ITEM', 'MD-LIST-ITEM',
-            'HA-TAB-GROUP-TAB', 'PAPER-TAB', 'SL-TAB', 'HA-TAB',
-            'HA-CONTROL-BUTTON', 'HA-CHIP'
-          ]);
-          let nativeTarget = null;
-          let probe = leaf;
-          for (let i = 0; i < 6 && probe; i++) {
-            const pt = (probe.tagName || '').toUpperCase();
-            const pr = (probe.getAttribute && probe.getAttribute('role') || '').toLowerCase();
-            if (NATIVE_CLICK_TAGS.has(pt) || pr === 'button' || pr === 'tab' || pr === 'link' || pr === 'switch') {
-              nativeTarget = probe;
-              break;
-            }
-            probe = probe.parentElement || (probe.getRootNode && probe.getRootNode().host);
-          }
+          // 5. True native click on the exact resolved element under the arrow tip!
+          performNativeClick(target, x, y);
+          setTimeout(updateCursorHoverHighlight, 220);
 
-          let clickedEl = nativeTarget || leaf;
-          // SVGElement in Safari/WebKit lacks .click(); climb to nearest HTMLElement if no nativeTarget
-          if (!nativeTarget) {
-            let htmlProbe = leaf;
-            let guard = 0;
-            while (htmlProbe && typeof htmlProbe.click !== 'function' && guard < 8) {
-              guard++;
-              htmlProbe = htmlProbe.parentElement || (htmlProbe.getRootNode && htmlProbe.getRootNode().host);
-            }
-            if (htmlProbe) clickedEl = htmlProbe;
-          }
-
-          performNativeClick(clickedEl, x, y);
-
-          if (isTextInput(clickedEl)) {
-            lastInputEl = clickedEl;
+          if (isTextInput(target)) {
+            lastInputEl = target;
             return JSON.stringify({
               ok: true, isTextInput: true, hasDialog: !!findActiveDialog(),
-              value: clickedEl.value || '',
-              placeholder: clickedEl.getAttribute('placeholder') || clickedEl.getAttribute('aria-label') || ''
+              value: target.value || '',
+              placeholder: target.getAttribute('placeholder') || target.getAttribute('aria-label') || ''
             });
           }
-          return JSON.stringify({ ok: true, isTextInput: false, hasDialog: !!findActiveDialog(), label: '点击：' + getReadableLabel(clickedEl) });
+          return JSON.stringify({ ok: true, isTextInput: false, hasDialog: !!findActiveDialog(), label: '点击：' + getReadableLabel(target) });
         },
 
-        cursorHoldN: function(nx, ny) {
-          const z = parseFloat(document.documentElement && document.documentElement.style.zoom) || 1.0;
-          const x = (nx * window.innerWidth) / z;
-          const y = (ny * window.innerHeight) / z;
-          const leaf = deepElementFromPoint(x, y);
-          if (!leaf) return JSON.stringify({ ok: false, hasDialog: !!findActiveDialog() });
-          const target = findNearestClickable(leaf);
+        cursorHold: function() {
+          const x = cursorX;
+          const y = cursorY;
+          flashDomCursorRipple(x, y);
+          const resolved = resolveClickTargetAt(x, y);
+          const target = resolved.target || resolved.leaf;
+          if (!target) return JSON.stringify({ ok: false, hasDialog: !!findActiveDialog() });
           dispatchHoldOrMoreInfo(target);
           return JSON.stringify({ ok: true, hasDialog: true, label: getReadableLabel(target) });
         },
