@@ -2,11 +2,11 @@
 //  HAWebDashboardScreen.swift
 //  HomeAssistantTV
 //
-//  Edge-to-edge full-screen Home Assistant Web Dashboard with:
-//    - Zero tvOS safe-area overscan padding
-//    - Strictly mutually exclusive D-Pad Mode (default) vs Cursor Mode (long-press Play/Pause)
-//    - 60fps Apple TV virtual pointer overlay (shown ONLY in Cursor Mode)
-//    - Subtle mode/action HUD + floating Quick Bar + native tvOS keyboard sheet
+//  Home Assistant Web Dashboard container with:
+//    - Standard tvOS framing (black edge rollback for 100% sidebar/tab visibility)
+//    - Strictly mutually exclusive D-Pad Mode vs instant Desktop Mouse Cursor Mode
+//    - Crisp macOS-style desktop arrow mouse pointer whose tip matches exact click (x, y)
+//    - Floating Quick Control Bar & native tvOS keyboard bridge
 //
 
 import SwiftUI
@@ -30,14 +30,14 @@ struct HAWebDashboardScreen: View {
 
     var body: some View {
         ZStack {
-            Color(red: 0.06, green: 0.08, blue: 0.13)
+            Color.black
                 .ignoresSafeArea()
 
             if manager.isWebKitSupported {
                 HAWebViewRepresentable(manager: manager)
                     .ignoresSafeArea()
 
-                // Thin top loading bar
+                // Top thin loading progress bar
                 if manager.isLoading && manager.loadProgress < 0.99 {
                     VStack {
                         GeometryReader { geo in
@@ -53,27 +53,31 @@ struct HAWebDashboardScreen: View {
                     .allowsHitTesting(false)
                 }
 
-                // 60fps Virtual Pointer (ONLY visible in Cursor Mode!)
+                // Instant Desktop Arrow Mouse Cursor (ONLY visible in Cursor Mode)
                 if manager.isCursorMode {
-                    VirtualCursorPointer(isClicking: manager.isCursorClicking)
-                        .position(manager.cursorPosition)
+                    DesktopMousePointer(isClicking: manager.isCursorClicking)
+                        // Offset by half the cursor frame so the exact top-left arrow TIP sits at cursorPosition!
+                        .position(
+                            x: manager.cursorPosition.x + 14,
+                            y: manager.cursorPosition.y + 18
+                        )
                         .allowsHitTesting(false)
 
-                    // Subtle corner pill indicating Cursor Mode is active
+                    // Subtle corner indicator
                     VStack {
                         HStack {
                             Spacer()
                             HStack(spacing: 10) {
-                                Image(systemName: "cursorarrow.click.2")
+                                Image(systemName: "cursorarrow")
                                     .font(.system(size: 18, weight: .bold))
                                     .foregroundColor(TVTheme.haBlue)
-                                Text("光标模式 · 播放/确认键点击 · 长按播放键退出")
+                                Text("光标模式 · 播放键点击 · 长按播放键精细面板 · 退出键返回方向键")
                                     .font(.system(size: 18, weight: .semibold, design: .rounded))
                                     .foregroundColor(.white.opacity(0.92))
                             }
                             .padding(.horizontal, 20)
                             .padding(.vertical, 10)
-                            .background(Capsule().fill(Color.black.opacity(0.72)))
+                            .background(Capsule().fill(Color.black.opacity(0.74)))
                             .overlay(Capsule().strokeBorder(TVTheme.haBlue.opacity(0.5), lineWidth: 1.2))
                             .padding(.top, 16)
                             .padding(.trailing, 24)
@@ -89,7 +93,7 @@ struct HAWebDashboardScreen: View {
                     Spacer()
                     if let hud = manager.hudMessage, !hud.isEmpty {
                         HStack(spacing: 12) {
-                            Image(systemName: manager.isCursorMode ? "cursorarrow.click.2" : "sparkles")
+                            Image(systemName: manager.isCursorMode ? "cursorarrow" : "sparkles")
                                 .font(.system(size: 20, weight: .bold))
                                 .foregroundColor(TVTheme.haBlue)
                             Text(hud)
@@ -113,10 +117,9 @@ struct HAWebDashboardScreen: View {
                     }
                 }
                 .ignoresSafeArea()
-                .animation(.spring(response: 0.28, dampingFraction: 0.82), value: manager.hudMessage)
+                .animation(.spring(response: 0.26, dampingFraction: 0.84), value: manager.hudMessage)
                 .allowsHitTesting(false)
 
-                // Floating Quick Control Bar (Short-press Play/Pause in D-Pad Mode)
                 if manager.showQuickBar {
                     quickBarOverlay
                         .transition(.opacity.combined(with: .move(edge: .top)))
@@ -134,7 +137,7 @@ struct HAWebDashboardScreen: View {
         .animation(.spring(response: 0.26, dampingFraction: 0.84), value: manager.showQuickBar)
         .onAppear {
             manager.ensureWebView(config: store.config)
-            manager.showHUD("方向键模式：左右切标签 · 上下切按钮 · 触控板滚屏 · 长按播放键切光标", duration: 3.8)
+            manager.showHUD("方向键模式：左右切标签/调条 · 上下切按钮 · 触控板滚屏 · 长按播放键开光标", duration: 3.8)
         }
         .onChange(of: store.config.baseURLString) { _, _ in
             manager.rebuildAndReload(config: store.config)
@@ -162,7 +165,7 @@ struct HAWebDashboardScreen: View {
                         Text("Home Assistant 快捷栏")
                             .font(.system(size: 32, weight: .bold, design: .rounded))
                             .foregroundColor(.white)
-                        Text("方向键模式：左右切标签(最左再按左→侧边栏) · 上下切按钮 · 触控板滚屏 · 长按播放键进/出光标模式")
+                        Text("按键模式：方向键控焦点/滑块、触控板上下滚屏 · 长按播放键进鼠标光标模式（退出键返回）")
                             .font(.system(size: 19, weight: .medium))
                             .foregroundColor(TVTheme.textSecondary)
                     }
@@ -174,15 +177,10 @@ struct HAWebDashboardScreen: View {
                     .buttonStyle(TVPillButtonStyle(accentColor: TVTheme.haBlue, isSelected: true))
                 }
 
-                // Row 1: Primary Quick Actions
                 HStack(spacing: 18) {
-                    quickActionButton(
-                        manager.isCursorMode ? "退出光标模式" : "开启光标模式",
-                        symbol: "cursorarrow.click.2",
-                        accent: TVTheme.haBlue
-                    ) {
+                    quickActionButton("开启鼠标光标模式", symbol: "cursorarrow", accent: TVTheme.haBlue) {
                         manager.showQuickBar = false
-                        manager.toggleCursorMode()
+                        manager.enterCursorMode()
                     }
                     quickActionButton("展开/收起侧边栏", symbol: "sidebar.left", accent: TVTheme.coolCyan) {
                         manager.toggleSidebar()
@@ -203,7 +201,6 @@ struct HAWebDashboardScreen: View {
                 }
                 .focusSection()
 
-                // Row 2: Page Zoom
                 VStack(alignment: .leading, spacing: 12) {
                     Text("页面缩放比例")
                         .font(.system(size: 20, weight: .semibold))
@@ -298,25 +295,49 @@ struct HAWebDashboardScreen: View {
     }
 }
 
-// MARK: - Glowing Apple TV Virtual Pointer
-private struct VirtualCursorPointer: View {
+// MARK: - Crisp Desktop-Style Arrow Mouse Pointer (Tip at exact top-left of 28x36 frame)
+private struct DesktopMousePointer: View {
     let isClicking: Bool
 
     var body: some View {
-        ZStack {
-            Circle()
-                .fill(TVTheme.haBlue.opacity(isClicking ? 0.45 : 0.24))
-                .frame(width: isClicking ? 48 : 38, height: isClicking ? 48 : 38)
+        ZStack(alignment: .topLeading) {
+            if isClicking {
+                Circle()
+                    .strokeBorder(TVTheme.haBlue, lineWidth: 3)
+                    .frame(width: 28, height: 28)
+                    .offset(x: -14, y: -14)
+                    .opacity(0.85)
+            }
 
-            Circle()
-                .fill(Color.white.opacity(0.94))
-                .frame(width: isClicking ? 18 : 22, height: isClicking ? 18 : 22)
+            DesktopArrowShape()
+                .fill(Color.black)
                 .overlay(
-                    Circle()
-                        .strokeBorder(TVTheme.haBlue, lineWidth: 3)
+                    DesktopArrowShape()
+                        .stroke(Color.white, lineWidth: 2.5)
                 )
-                .shadow(color: Color.black.opacity(0.55), radius: 8, y: 3)
+                .frame(width: 28, height: 36)
+                .shadow(color: .black.opacity(0.65), radius: 5, x: 1, y: 3)
+                .scaleEffect(isClicking ? 0.90 : 1.0, anchor: .topLeading)
         }
-        .animation(.spring(response: 0.16, dampingFraction: 0.7), value: isClicking)
+        .frame(width: 28, height: 36, alignment: .topLeading)
+        .animation(.easeOut(duration: 0.1), value: isClicking)
+    }
+}
+
+private struct DesktopArrowShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        let w = rect.width
+        let h = rect.height
+        // Exact arrow tip at (0, 0)
+        p.move(to: CGPoint(x: 0, y: 0))
+        p.addLine(to: CGPoint(x: 0, y: h * 0.80))
+        p.addLine(to: CGPoint(x: w * 0.28, y: h * 0.62))
+        p.addLine(to: CGPoint(x: w * 0.48, y: h * 0.96))
+        p.addLine(to: CGPoint(x: w * 0.65, y: h * 0.88))
+        p.addLine(to: CGPoint(x: w * 0.45, y: h * 0.55))
+        p.addLine(to: CGPoint(x: w * 0.86, y: h * 0.52))
+        p.closeSubpath()
+        return p
     }
 }

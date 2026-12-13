@@ -2,21 +2,19 @@
 //  HAWebViewRepresentable.swift
 //  HomeAssistantTV
 //
-//  Zero-margin full-bleed GCEventViewController hosting the embedded WKWebView.
-//  Implements strictly mutually exclusive D-Pad Mode vs Cursor Mode:
-//    - Long-press Play/Pause (>= 0.55s): toggle Cursor Mode ON / OFF
+//  GCEventViewController hosting the embedded WKWebView with standard tvOS
+//  framing (black margin rollback for full sidebar/tab compatibility) and
+//  exact button mapping:
 //    - D-Pad Mode (default):
-//        * Touchpad pan = smooth vertical page scrolling
-//        * Up/Down/Left/Right = HA Shadow-DOM focus / tab / slider / 2D sidebar nav
-//        * Short Select = click; Long Select (>= 0.55s) = HA hold_action (more-info)
-//        * Short Play/Pause = Quick Control Bar (or toggle mute in full-screen camera)
-//    - Cursor Mode:
-//        * D-Pad arrows completely disabled
-//        * Touchpad pan = 60fps virtual mouse pointer
-//        * Short Play/Pause OR Short Select = mouse click at cursor
-//        * Long Select (>= 0.55s) = fine-control popup at cursor
-//        * Long Play/Pause (>= 0.55s) = exit Cursor Mode back to D-Pad Mode
-//    - Mute key (HID keyboardMute): toggles full-screen camera audio mute/unmute
+//        * Up/Down/Left/Right = Lovelace focus / tab / slider / 2D sidebar nav
+//        * Touchpad pan = smooth vertical scrolling
+//        * Select short = click; Select long (>=0.5s) = fine-control popup
+//        * Play/Pause short = Quick Bar; Play/Pause long (>=0.5s) = enter Cursor Mode
+//    - Cursor Mode (desktop mouse):
+//        * Touchpad pan = instant 60fps desktop arrow cursor
+//        * Play/Pause short = left click; Play/Pause long (>=0.5s) = fine-control popup
+//        * Menu (Exit) = exit Cursor Mode back to D-Pad Mode
+//        * Select & D-Pad arrows = completely disabled
 //
 
 import SwiftUI
@@ -40,7 +38,6 @@ final class HAWebViewController: GCEventViewController, UIGestureRecognizerDeleg
     private weak var attachedWebView: UIView?
     private var panGesture: UIPanGestureRecognizer?
 
-    // Long-press timers for Select (fine-control popup) & Play/Pause (toggle Cursor Mode)
     private var selectHoldTimer: Timer?
     private var didTriggerSelectHold = false
 
@@ -72,13 +69,9 @@ final class HAWebViewController: GCEventViewController, UIGestureRecognizerDeleg
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = UIColor(red: 0.06, green: 0.08, blue: 0.13, alpha: 1.0)
-        // Strip tvOS overscan safe-area margins so sidebar & top tabs sit 100% flush to screen edges!
+        view.backgroundColor = .black
         edgesForExtendedLayout = .all
         extendedLayoutIncludesOpaqueBars = true
-        viewRespectsSystemMinimumLayoutMargins = false
-        view.insetsLayoutMarginsFromSafeArea = false
-        view.directionalLayoutMargins = .zero
 
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handleTouchpadPan(_:)))
         pan.cancelsTouchesInView = false
@@ -89,21 +82,14 @@ final class HAWebViewController: GCEventViewController, UIGestureRecognizerDeleg
         syncWebViewAndInputState()
     }
 
-    override func viewSafeAreaInsetsDidChange() {
-        super.viewSafeAreaInsetsDidChange()
-        zeroOutSystemSafeAreaInsets()
-    }
-
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        zeroOutSystemSafeAreaInsets()
         attachedWebView?.frame = view.bounds
         manager.updateViewportSize(view.bounds.size)
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        zeroOutSystemSafeAreaInsets()
         syncWebViewAndInputState()
         manager.updateViewportSize(view.bounds.size)
     }
@@ -116,22 +102,10 @@ final class HAWebViewController: GCEventViewController, UIGestureRecognizerDeleg
         }
     }
 
-    /// Cancels tvOS's default (60pt top/bottom, 80pt left/right) overscan safe-area insets
-    /// so WKWebView reports env(safe-area-inset-*) == 0px and renders edge-to-edge like desktop web.
-    private func zeroOutSystemSafeAreaInsets() {
-        guard let window = view.window else { return }
-        let sys = window.safeAreaInsets
-        let target = UIEdgeInsets(top: -sys.top, left: -sys.left, bottom: -sys.bottom, right: -sys.right)
-        if additionalSafeAreaInsets != target {
-            additionalSafeAreaInsets = target
-        }
-    }
-
     func syncWebViewAndInputState() {
         if let targetWebView = manager.webView, attachedWebView !== targetWebView {
             attachedWebView?.removeFromSuperview()
             attachedWebView = targetWebView
-            targetWebView.insetsLayoutMarginsFromSafeArea = false
             targetWebView.frame = view.bounds
             targetWebView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             view.addSubview(targetWebView)
@@ -160,7 +134,7 @@ final class HAWebViewController: GCEventViewController, UIGestureRecognizerDeleg
         return true
     }
 
-    // MARK: - Touchpad Pan (D-Pad Mode = Vertical Scroll, Cursor Mode = Cursor Move)
+    // MARK: - Touchpad Pan (D-Pad Mode = Vertical Scroll, Cursor Mode = Desktop Mouse Move)
 
     @objc private func handleTouchpadPan(_ gesture: UIPanGestureRecognizer) {
         guard isWebControlActive else { return }
@@ -181,7 +155,6 @@ final class HAWebViewController: GCEventViewController, UIGestureRecognizerDeleg
 
         var handled = false
         for press in presses {
-            // Hardware/HID Mute button -> toggle camera audio mute/unmute
             if press.key?.keyCode == .keyboardMute {
                 handled = true
                 manager.toggleCameraMute()
@@ -215,13 +188,16 @@ final class HAWebViewController: GCEventViewController, UIGestureRecognizerDeleg
 
             case .select:
                 handled = true
-                didTriggerSelectHold = false
-                selectHoldTimer?.invalidate()
-                selectHoldTimer = Timer.scheduledTimer(withTimeInterval: 0.55, repeats: false) { [weak self] _ in
-                    Task { @MainActor in
-                        guard let self else { return }
-                        self.didTriggerSelectHold = true
-                        self.manager.performHoldSelect()
+                // In Cursor Mode, Select is intentionally disabled per user spec!
+                if !manager.isCursorMode {
+                    didTriggerSelectHold = false
+                    selectHoldTimer?.invalidate()
+                    selectHoldTimer = Timer.scheduledTimer(withTimeInterval: 0.50, repeats: false) { [weak self] _ in
+                        Task { @MainActor in
+                            guard let self else { return }
+                            self.didTriggerSelectHold = true
+                            self.manager.performDPadHoldSelect()
+                        }
                     }
                 }
 
@@ -229,12 +205,17 @@ final class HAWebViewController: GCEventViewController, UIGestureRecognizerDeleg
                 handled = true
                 didTriggerPlayPauseHold = false
                 playPauseHoldTimer?.invalidate()
-                // Long-press Play/Pause (>= 0.55s) toggles Cursor Mode ON / OFF!
-                playPauseHoldTimer = Timer.scheduledTimer(withTimeInterval: 0.55, repeats: false) { [weak self] _ in
+                playPauseHoldTimer = Timer.scheduledTimer(withTimeInterval: 0.50, repeats: false) { [weak self] _ in
                     Task { @MainActor in
                         guard let self else { return }
                         self.didTriggerPlayPauseHold = true
-                        self.manager.toggleCursorMode()
+                        if self.manager.isCursorMode {
+                            // Cursor Mode: Long-press Play/Pause -> open fine-control more-info dialog!
+                            self.manager.performCursorHold()
+                        } else {
+                            // D-Pad Mode: Long-press Play/Pause -> enter Cursor Mode!
+                            self.manager.enterCursorMode()
+                        }
                     }
                 }
 
@@ -273,8 +254,8 @@ final class HAWebViewController: GCEventViewController, UIGestureRecognizerDeleg
                 handled = true
                 selectHoldTimer?.invalidate()
                 selectHoldTimer = nil
-                if !didTriggerSelectHold {
-                    manager.performPrimarySelect()
+                if !manager.isCursorMode && !didTriggerSelectHold {
+                    manager.performDPadSelect()
                 }
                 didTriggerSelectHold = false
 
@@ -286,10 +267,10 @@ final class HAWebViewController: GCEventViewController, UIGestureRecognizerDeleg
                     if manager.isCameraFullScreen {
                         manager.toggleCameraMute()
                     } else if manager.isCursorMode {
-                        // In Cursor Mode, short-press Play/Pause acts as confirm/left-click!
-                        manager.performPrimarySelect()
+                        // Cursor Mode: Short-press Play/Pause -> exact mouse click at cursor tip!
+                        manager.performCursorClick()
                     } else {
-                        // In D-Pad Mode, short-press Play/Pause opens the Quick Bar
+                        // D-Pad Mode: Short-press Play/Pause -> Quick Bar
                         manager.showQuickBar.toggle()
                     }
                 }

@@ -2,9 +2,12 @@
 //  HAWebDashboardManager.swift
 //  HomeAssistantTV
 //
-//  Coordinates the embedded WKWebView with strictly mutually exclusive
-//  D-Pad Navigation Mode (default) and Cursor Mode (toggled via long-press
-//  Play/Pause), plus full-screen camera mute toggle, zoom, and native keyboard.
+//  Coordinates the embedded WKWebView with strictly mutually exclusive:
+//    - D-Pad Mode (default): D-Pad nav, Select click/hold, touchpad vertical scroll,
+//      long-press Play/Pause to enter Cursor Mode.
+//    - Desktop Mouse Cursor Mode: zero-lag 60fps desktop arrow cursor, touchpad moves
+//      pointer anywhere, short Play/Pause = click, long Play/Pause = fine-control popup,
+//      Menu = exit Cursor Mode, Select & D-Pad disabled.
 //
 
 import SwiftUI
@@ -18,9 +21,6 @@ final class HAWebDashboardManager: ObservableObject {
     @Published private(set) var isLoading: Bool = false
     @Published private(set) var loadProgress: Double = 0.0
 
-    /// Strictly mutually exclusive modes:
-    /// - false (default): D-Pad navigation + touchpad vertical page scroll
-    /// - true (long-press Play/Pause): Mouse-like Cursor Mode, D-Pad navigation stopped
     @Published var isCursorMode: Bool = false
     @Published var cursorPosition: CGPoint = CGPoint(x: 960, y: 540)
     @Published var isCursorClicking: Bool = false
@@ -30,7 +30,6 @@ final class HAWebDashboardManager: ObservableObject {
     @Published var showQuickBar: Bool = false
     @Published var hudMessage: String?
 
-    // Native tvOS keyboard bridge when user clicks a web <input>
     @Published var showTextInputSheet: Bool = false
     @Published var textInputDraft: String = ""
     @Published var textInputPlaceholder: String = ""
@@ -40,6 +39,8 @@ final class HAWebDashboardManager: ObservableObject {
     private var progressTimer: Timer?
     private var hudDismissTask: Task<Void, Never>?
     private var lastCursorJSTime: TimeInterval = 0
+    private var lastScrollJSTime: TimeInterval = 0
+    private var pendingScrollDY: CGFloat = 0
 
     // MARK: - Lifecycle & Loading
 
@@ -92,112 +93,120 @@ final class HAWebDashboardManager: ObservableObject {
         guard size.width > 100 && size.height > 100 else { return }
         viewportSize = size
         cursorPosition = CGPoint(
-            x: min(max(cursorPosition.x, 10), size.width - 10),
-            y: min(max(cursorPosition.y, 10), size.height - 10)
+            x: min(max(cursorPosition.x, 4), size.width - 4),
+            y: min(max(cursorPosition.y, 4), size.height - 4)
         )
     }
 
-    // MARK: - Mode Switching (Long-Press Play/Pause)
+    // MARK: - Mode Switching
 
-    func toggleCursorMode() {
-        isCursorMode.toggle()
-        if isCursorMode {
-            // Center cursor gracefully if off-edge
-            cursorPosition = CGPoint(
-                x: min(max(cursorPosition.x, 60), max(120, viewportSize.width - 60)),
-                y: min(max(cursorPosition.y, 60), max(120, viewportSize.height - 60))
-            )
-            ensureRuntimeAndEval("window.__HATV__.enterCursorMode()")
-            showHUD("已进入光标模式 · 播放/确认键点击 · 长按确认键精细控制 · 再长按播放键退出", duration: 3.4)
-        } else {
-            ensureRuntimeAndEval("window.__HATV__.exitCursorMode()")
-            showHUD("已退出光标模式，恢复方向键控制", duration: 2.0)
-        }
+    func enterCursorMode() {
+        guard !isCursorMode else { return }
+        isCursorMode = true
+        cursorPosition = CGPoint(
+            x: min(max(cursorPosition.x, 80), max(160, viewportSize.width - 80)),
+            y: min(max(cursorPosition.y, 80), max(160, viewportSize.height - 80))
+        )
+        ensureRuntimeAndEval("window.__HATV__.enterCursorMode()")
+        showHUD("鼠标光标模式 · 播放键点击 · 长按播放键精细面板 · 退出键返回方向键", duration: 3.2)
     }
 
-    // MARK: - D-Pad Mode Controls (Inactive in Cursor Mode)
+    func exitCursorMode() {
+        guard isCursorMode else { return }
+        isCursorMode = false
+        ensureRuntimeAndEval("window.__HATV__.exitCursorMode()")
+        showHUD("已退出光标模式，返回方向键控制", duration: 1.8)
+    }
+
+    // MARK: - D-Pad Mode Controls (Disabled in Cursor Mode)
 
     func handleDPad(_ direction: String) {
-        guard webView != nil, !isCursorMode else { return }
-        if isCameraFullScreen { return }
+        guard webView != nil, !isCursorMode, !isCameraFullScreen else { return }
         ensureRuntimeAndEval("window.__HATV__.dpad('\(direction)')") { [weak self] result in
             guard let self, let dict = Self.parseJSON(result) else { return }
             let label = (dict["label"] as? String) ?? ""
             if !label.isEmpty {
                 let action = (dict["action"] as? String) ?? ""
-                let dur: Double = (action == "slider") ? 1.3 : 1.9
-                self.showHUD(label, duration: dur)
+                self.showHUD(label, duration: action == "slider" ? 1.3 : 1.9)
             }
         }
     }
 
-    // MARK: - Select & Hold Controls
+    // MARK: - D-Pad Select / Cursor PlayPause Click & Hold
 
-    func performPrimarySelect() {
-        guard webView != nil else { return }
+    func performDPadSelect() {
+        guard webView != nil, !isCursorMode else { return }
         if isCameraFullScreen {
             toggleCameraMute()
             return
         }
-        if isCursorMode {
-            flashCursorClick()
-            let x = Int(cursorPosition.x.rounded())
-            let y = Int(cursorPosition.y.rounded())
-            ensureRuntimeAndEval("window.__HATV__.cursorClick(\(x), \(y))") { [weak self] result in
-                self?.handleClickResult(result)
-            }
-        } else {
-            ensureRuntimeAndEval("window.__HATV__.clickFocused()") { [weak self] result in
-                self?.handleClickResult(result)
-            }
+        ensureRuntimeAndEval("window.__HATV__.clickFocused()") { [weak self] result in
+            self?.handleClickResult(result)
         }
     }
 
-    func performHoldSelect() {
-        guard webView != nil, !isCameraFullScreen else { return }
-        if isCursorMode {
-            flashCursorClick()
-            let x = Int(cursorPosition.x.rounded())
-            let y = Int(cursorPosition.y.rounded())
-            ensureRuntimeAndEval("window.__HATV__.cursorHold(\(x), \(y))") { [weak self] _ in
-                self?.showHUD("已调出精细控制窗口", duration: 1.6)
-            }
-        } else {
-            ensureRuntimeAndEval("window.__HATV__.holdFocused()") { [weak self] _ in
-                self?.showHUD("已调出精细控制窗口", duration: 1.6)
-            }
+    func performDPadHoldSelect() {
+        guard webView != nil, !isCursorMode, !isCameraFullScreen else { return }
+        ensureRuntimeAndEval("window.__HATV__.holdFocused()") { [weak self] _ in
+            self?.showHUD("已展开精细控制面板", duration: 1.5)
         }
     }
 
-    // MARK: - Touchpad Pan (D-Pad Mode = Vertical Scroll, Cursor Mode = Cursor Move)
+    func performCursorClick() {
+        guard webView != nil, isCursorMode else { return }
+        if isCameraFullScreen {
+            toggleCameraMute()
+            return
+        }
+        flashCursorClick()
+        let x = Int(cursorPosition.x.rounded())
+        let y = Int(cursorPosition.y.rounded())
+        ensureRuntimeAndEval("window.__HATV__.cursorClick(\(x), \(y))") { [weak self] result in
+            self?.handleClickResult(result)
+        }
+    }
+
+    func performCursorHold() {
+        guard webView != nil, isCursorMode, !isCameraFullScreen else { return }
+        flashCursorClick()
+        let x = Int(cursorPosition.x.rounded())
+        let y = Int(cursorPosition.y.rounded())
+        ensureRuntimeAndEval("window.__HATV__.cursorHold(\(x), \(y))") { [weak self] _ in
+            self?.showHUD("已展开精细控制面板", duration: 1.5)
+        }
+    }
+
+    // MARK: - Touchpad Pan (D-Pad = Smooth Vertical Scroll, Cursor = Instant Desktop Mouse!)
 
     func handleTouchpadPan(translation: CGSize) {
         guard webView != nil, !isCameraFullScreen else { return }
+
         if isCursorMode {
-            moveCursor(by: CGSize(width: translation.width * 1.35, height: translation.height * 1.35))
+            // Instant 60fps desktop mouse movement (zero IPC lag!)
+            let nx = min(max(cursorPosition.x + translation.width * 1.45, 2), max(100, viewportSize.width - 2))
+            let ny = min(max(cursorPosition.y + translation.height * 1.45, 2), max(100, viewportSize.height - 2))
+            cursorPosition = CGPoint(x: nx, y: ny)
+
+            let now = Date().timeIntervalSinceReferenceDate
+            if now - lastCursorJSTime >= 0.035 {
+                lastCursorJSTime = now
+                // Ultra-lightweight 30-byte call (does NOT re-send runtime script!)
+                evalFast("window.__HATV__&&window.__HATV__.cm(\(Int(nx)),\(Int(ny)))")
+            }
         } else {
-            // In D-Pad Mode, touchpad strictly scrolls the dashboard vertically!
-            let dy = -translation.height * 1.85
-            if abs(dy) > 1.5 {
-                ensureRuntimeAndEval("window.__HATV__.scrollBy(0, \(Int(dy.rounded())))")
+            // D-Pad Mode: touchpad smoothly scrolls the active HA scroll container vertically
+            pendingScrollDY += -translation.height * 2.4
+            let now = Date().timeIntervalSinceReferenceDate
+            if now - lastScrollJSTime >= 0.025 && abs(pendingScrollDY) >= 2.0 {
+                let dy = Int(pendingScrollDY.rounded())
+                pendingScrollDY = 0
+                lastScrollJSTime = now
+                evalFast("window.__HATV__&&window.__HATV__.scrollBy(0,\(dy))")
             }
         }
     }
 
-    func moveCursor(by delta: CGSize) {
-        guard isCursorMode else { return }
-        let nx = min(max(cursorPosition.x + delta.width, 8), max(100, viewportSize.width - 8))
-        let ny = min(max(cursorPosition.y + delta.height, 8), max(100, viewportSize.height - 8))
-        cursorPosition = CGPoint(x: nx, y: ny)
-
-        let now = Date().timeIntervalSinceReferenceDate
-        if now - lastCursorJSTime >= 0.032 {
-            lastCursorJSTime = now
-            ensureRuntimeAndEval("window.__HATV__.cursorMove(\(Int(nx)), \(Int(ny)))")
-        }
-    }
-
-    // MARK: - Camera Mute & Menu / Back / Sidebar / Zoom
+    // MARK: - Camera Mute / Menu / Sidebar / Zoom
 
     func toggleCameraMute() {
         guard webView != nil else { return }
@@ -217,10 +226,24 @@ final class HAWebDashboardManager: ObservableObject {
             showQuickBar = false
             return
         }
+
+        // In Cursor Mode: exit full-screen camera / open dialog first, otherwise immediately exit Cursor Mode!
+        if isCursorMode {
+            if isCameraFullScreen {
+                ensureRuntimeAndEval("window.__HATV__.closeTopDialogOrBack()") { [weak self] _ in
+                    self?.isCameraFullScreen = false
+                    self?.showHUD("已退出全屏监控", duration: 1.4)
+                }
+                return
+            }
+            exitCursorMode()
+            return
+        }
+
+        // In D-Pad Mode: close camera/dialog/sidebar first, else open Quick Bar
         ensureRuntimeAndEval("window.__HATV__.closeTopDialogOrBack()") { [weak self] result in
             guard let self else { return }
-            let status = (result as? String) ?? "none"
-            switch status {
+            switch (result as? String) ?? "none" {
             case "camera_closed":
                 self.isCameraFullScreen = false
                 self.showHUD("已退出全屏监控", duration: 1.4)
@@ -229,19 +252,17 @@ final class HAWebDashboardManager: ObservableObject {
             case "sidebar_closed":
                 self.showHUD("已收起侧边栏", duration: 1.4)
             default:
-                if self.isCursorMode {
-                    self.toggleCursorMode()
-                } else {
-                    self.showQuickBar = true
-                }
+                self.showQuickBar = true
             }
         }
     }
 
     func toggleSidebar() {
         showQuickBar = false
-        ensureRuntimeAndEval("window.__HATV__.toggleSidebar()")
-        showHUD("已切换侧边栏", duration: 1.5)
+        ensureRuntimeAndEval("window.__HATV__.toggleSidebar()") { [weak self] result in
+            let state = (result as? String) == "opened" ? "已展开侧边栏" : "已收起侧边栏"
+            self?.showHUD(state, duration: 1.5)
+        }
     }
 
     func applyZoom(_ scale: Double) {
@@ -263,28 +284,39 @@ final class HAWebDashboardManager: ObservableObject {
         guard let dict = Self.parseJSON(result) else { return }
         if (dict["isCameraFullScreen"] as? Bool) == true {
             isCameraFullScreen = true
-            showHUD("全屏监控 · 按静音键或确认键切换声音 · Menu 退出", duration: 2.8)
+            showHUD("全屏监控 · 按静音键或播放键切换声音 · 退出键关闭", duration: 2.6)
             return
         }
         if (dict["isTextInput"] as? Bool) == true {
             textInputDraft = (dict["value"] as? String) ?? ""
             textInputPlaceholder = (dict["placeholder"] as? String) ?? "请输入文本"
             showTextInputSheet = true
+            return
+        }
+        if let label = dict["label"] as? String, !label.isEmpty, label.contains("侧边栏") || label.contains("%") {
+            showHUD(label, duration: 1.4)
         }
     }
 
     private func flashCursorClick() {
         isCursorClicking = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.13) { [weak self] in
             self?.isCursorClicking = false
         }
     }
 
+    /// Ultra-fast JS call for 30–60Hz cursor moves & touchpad scrolling (zero script re-injection overhead).
+    private func evalFast(_ script: String) {
+        guard let webView else { return }
+        HAWebKitBridge.evaluateJavaScript(script, on: webView, completion: nil)
+    }
+
+    /// Ensures __HATV__ v4 is mounted (lazy recovery after navigation) then invokes the call.
     private func ensureRuntimeAndEval(_ call: String, completion: ((Any?) -> Void)? = nil) {
         guard let webView else { return }
         let wrapped = """
         (function() {
-          if (!window.__HATV__ || window.__HATV__.version !== 3) {
+          if (!window.__HATV__ || window.__HATV__.version !== 4) {
             \(HAWebControllerJS.runtimeScript)
           }
           return \(call);
@@ -306,7 +338,8 @@ final class HAWebDashboardManager: ObservableObject {
                 self.isLoading = loading
                 self.loadProgress = progress
                 if finishedNow || (!loading && progress >= 0.99) {
-                    self.ensureRuntimeAndEval("window.__HATV__.enforceLayout()")
+                    // Mount v4 runtime once after page load so fast cursor/scroll calls work immediately!
+                    self.ensureRuntimeAndEval("window.__HATV__.version")
                     if abs(self.zoomScale - 1.0) > 0.01 {
                         self.ensureRuntimeAndEval("window.__HATV__.setZoom(\(self.zoomScale))")
                     }
